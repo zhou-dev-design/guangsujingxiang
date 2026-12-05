@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(2, 4, 3, 0),
-    prodvers=(2, 4, 3, 0),
+    filevers=(2, 4, 22, 0),
+    prodvers=(2, 4, 22, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -14,11 +14,11 @@ VSVersionInfo(
       StringTable('080404B0', [
         StringStruct('CompanyName', 'LightMirror'),
         StringStruct('FileDescription', '光速镜像 · GitHub 下载器（桌面版）'),
-        StringStruct('FileVersion', '2.4.3.0'),
+        StringStruct('FileVersion', '2.4.22.0'),
         StringStruct('InternalName', 'LightMirror'),
         StringStruct('OriginalFilename', 'LightMirror.exe'),
         StringStruct('ProductName', '光速镜像'),
-        StringStruct('ProductVersion', '2.4.3.0')
+        StringStruct('ProductVersion', '2.4.22.0')
       ])
     ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])

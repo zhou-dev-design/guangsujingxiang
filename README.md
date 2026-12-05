@@ -7,7 +7,7 @@
 | 文件 | 端 | 体积 | 说明 |
 | --- | --- | --- | --- |
 | `release/LightMirror-2.0.6.apk` | 安卓 | 176 KB | 原生 Java，minSdk 29 / targetSdk 36，装完直接用 |
-| `release/LightMirror-Desktop-2.4.3.exe` | 电脑 | 35 MB | Python + PySide6 单文件，双击即用 |
+| `release/LightMirror-Desktop-2.4.22.exe` | 电脑 | 38 MB | Python + PySide6 单文件，双击打开 GUI，也支持命令行后台下载 |
 | `release/LightMirror-Desktop-3.0.0-rust.exe` | 电脑 | 5.4 MB | Rust + Tauri 便携版，免安装 |
 
 三端功能一致，版本号各自独立维护。仓库的 `release/` 和 GitHub 发布页各放一份，任取其一。
@@ -23,6 +23,7 @@
 - **断点续传**：分片落在 `<文件名>.part.parts/`，暂停、换镜像、关掉程序再开都能接着下；全部到齐才拼成 `.part` 并改名。
 - **失败自动换镜像**：按测速排名顺延重试；镜像不支持 `Range` 时自动退回单线程，不会下坏文件。
 - 同名文件可选直接替换 / 自动改名（`名字 (2)`）/ 跳过。
+- 电脑端 2.4.22 起支持命令行后台下载：`LightMirror-Desktop-2.4.22.exe --url "owner/repo" --out "D:\下载" --format exe,zip`，不弹窗，进度写 `lightmirror.log`。
 
 ### 版本追踪
 

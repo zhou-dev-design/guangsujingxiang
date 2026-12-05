@@ -6,13 +6,21 @@
 
 | 端 | 版本 | 产物 | 说明 |
 | --- | --- | --- | --- |
-| 电脑端 | **2.4.3** | `release/LightMirror-Desktop-2.4.3.exe` | Python + PySide6 单文件，35 MB，Windows 双击即用 |
+| 电脑端 | **2.4.22** | `release/LightMirror-Desktop-2.4.22.exe` | Python + PySide6 单文件，38 MB，GUI + 无 GUI 命令行后台下载 |
 | 电脑端 | **3.0.0** | `release/LightMirror-Desktop-3.0.0-rust.exe` | Rust + Tauri 便携版，5.4 MB，免安装 |
 | 安卓端 | **2.0.6** | `release/LightMirror-2.0.6.apk` | minSdk 29 / targetSdk 36 / versionCode 26 |
 
 两端的版本号各自独立，修复记录混排在一起，标题里会标明是哪一端。
 
 ---
+
+### 2.4.22（电脑端）：后台命令行模式 + 删除页幽灵窗根治
+
+- 新增无 GUI 命令行模式：带 `--url` 时进入后台下载，不弹窗；支持 `--out`、`--filename`、`--format`、`--token`，退出码 0/1/2/3，进度写 `lightmirror.log`。不带参数仍打开 GUI。
+- 根治下载历史页删除时的“屏幕中间小竖条”：原因是 `HistoryRow` 里 `Check` 在还没有父控件时先 `setVisible()`，Qt 把它当顶层窗口创建，31×54 的幽灵窗每帧反复出现并阻塞 UI 线程；改为 `Check(..., parent=self)`、`addWidget()` 后再显示。
+- 删除确认改为底部栏内联二次确认，不再创建 QDialog / 遮罩 / 嵌套事件循环；记录删除后的写盘和列表重建延后到下一事件周期。
+- 下载失败整轮自动重试上限 4 轮；Release 资产 SHA-256 校验；修复点击“删除选中”把按钮 `clicked(bool)` 误当 ids 的 `TypeError`。
+- 打包补上 PySide6 / shiboken6 的 DLL 搜索目录与 Qt 插件；`build_exe.bat` 会收齐 platforms/imageformats/iconengines/styles/platforminputcontexts，避免打包后启动失败。
 
 ### 3.0.0（电脑端）：Rust + Tauri 重写，体积从 35 MB 降到 5.4 MB
 

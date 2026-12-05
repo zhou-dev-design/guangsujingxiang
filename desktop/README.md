@@ -5,7 +5,7 @@
 
 | 交付物 | 说明 |
 | --- | --- |
-| `LightMirror-Desktop-2.4.3.exe` | Windows 单文件程序，双击即用（35 MB，含 Python 与 Qt 运行时） |
+| `LightMirror-Desktop-2.4.22.exe` | Windows 单文件程序，双击打开 GUI，也支持无 GUI 命令行后台下载（约 38 MB，含 Python 与 Qt 运行时） |
 | `lightmirror.py` | 完整源码，一个文件；`python lightmirror.py` 直接运行 |
 | `screenshots/` | 深色 / 浅色 / 黑白三套主题与各页面截图 |
 | `build_exe.bat` | 在 Windows 上一键重新打包 EXE |
@@ -136,10 +136,22 @@
 
 ### 直接运行 EXE
 
-双击 `LightMirror-Desktop-2.4.3.exe`。单文件模式首次启动会解压到临时目录，大约 2–5 秒；之后秒开。
+双击 `LightMirror-Desktop-2.4.22.exe`。单文件模式首次启动会解压到临时目录，大约 2–5 秒；之后秒开。
 程序不写注册表，配置放在 `%APPDATA%\LightMirror\state.json`，卸载直接删文件即可。
 
 > 个别杀软会对 PyInstaller 单文件报「未知程序」，加白名单即可；不想用单文件可以按下面的方法打成文件夹版。
+
+### 命令行后台下载（无 GUI，2.4.22 起）
+
+带 `--url` 时直接进入后台模式，不弹窗；进度写在 exe 同目录 `lightmirror.log`：
+
+```bat
+LightMirror-Desktop-2.4.22.exe --url "https://github.com/owner/repo/releases/download/v1.0/file.exe" --out "D:\下载"
+LightMirror-Desktop-2.4.22.exe --url "owner/repo" --out "D:\下载" --format exe,zip
+```
+
+参数：`--url/-u`、`--out/-o`、`--filename/-f`、`--format`（逗号分隔，可用 `all`）、`--token`。
+退出码：`0` 全部成功，`1` 有失败，`2` 链接或参数问题，`3` 异常。不带 `--url` 时正常打开 GUI。
 
 ### 从源码运行
 
@@ -152,16 +164,9 @@ python lightmirror.py
 
 ### 重新打包 EXE
 
-Windows 上双击 `build_exe.bat`，或手动执行：
+Windows 上双击 `build_exe.bat`。脚本会自动注册 PySide6 / shiboken6 的 DLL 目录，并通过 `rthook_pyside_dlls.py` 和 `--add-binary` 收齐 Qt 平台插件，避免打包后启动报「找不到 Qt 平台插件」或「DLL load failed」。
 
-```bat
-python -m pip install -r requirements.txt pyinstaller
-python -m PyInstaller --noconfirm --clean --onefile --windowed --noupx ^
-  --name LightMirror --icon assets\lightmirror.ico ^
-  --version-file version_info.txt lightmirror.py
-```
-
-产物在 `dist\LightMirror.exe`。想要启动更快的文件夹版，把 `--onefile` 换成 `--onedir` 即可。
+产物在 `dist\LightMirror-Desktop-2.4.22.exe`。想要启动更快的文件夹版，把 `--onefile` 换成 `--onedir` 即可。
 
 ---
 

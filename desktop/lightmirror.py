@@ -17,6 +17,7 @@ GitHub 镜像下载 + 版本追踪，单文件、无第三方依赖（除 PySide
 """
 
 import json
+import hashlib
 import math
 import os
 import platform
@@ -34,11 +35,20 @@ from datetime import datetime, timedelta, timezone
 from functools import cmp_to_key
 from pathlib import Path
 
+if os.name == "nt" and hasattr(os, "add_dll_directory"):
+    try:
+        _site_dir = Path(sys.executable).resolve().parent / "Lib" / "site-packages"
+        for _dll_dir in (_site_dir, _site_dir / "PySide6", _site_dir / "shiboken6"):
+            if _dll_dir.is_dir():
+                os.add_dll_directory(str(_dll_dir))
+    except Exception:
+        pass
+
 APP_NAME = "光速镜像"
 APP_NAME_EN = "LightMirror"
-APP_VERSION = "2.4.3"
-BUILD_NO = 9
-UA = "LightMirror-Desktop/2.2 (+https://github.com)"
+APP_VERSION = "2.4.22"
+BUILD_NO = 27
+UA = "LightMirror-Desktop/2.4.22 (+https://github.com)"
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
 BJ = timezone(timedelta(hours=8))
@@ -919,6 +929,112 @@ class HttpError(Exception):
         self.code = code
 
 
+# 镜像经常用 200 + 小 HTML/文本错误页（登录、限流、Cloudflare 拦截、
+# 「请在手机上访问」）来冒充下载。这里统一识别，避免把错误页当文件大小。
+_TEXT_TARGETS = (".html", ".htm", ".txt", ".json", ".xml", ".csv", ".md",
+                 ".log", ".ini", ".yaml", ".yml", ".js", ".css", ".py",
+                 ".bat", ".sh")
+_ERROR_MARKERS = (
+    b"<!doctype html", b"<html", b"<head", b"<body", b"<title",
+    b"<?xml", b"just a moment", b"attention required",
+    b"enable javascript", b"bad gateway", b"not found", b"access denied",
+    b"forbidden", b"rate limit", b"too many requests",
+    b"service unavailable", b"cloudflare", b"<meta http-equiv",
+    "\u8bf7\u5230\u624b\u673a".encode(), "\u8bf7\u5728\u624b\u673a".encode(),
+    "\u8bf7\u767b\u5f55".encode(), "\u767b\u5f55\u540e".encode(),
+    "\u8bbf\u95ee\u88ab\u62d2\u7edd".encode(), "\u7cfb\u7edf\u7e41\u5fd9".encode(),
+    "\u7f51\u7edc\u9519\u8bef".encode(),
+)
+_BINARY_MAGIC = {
+    ".exe": (b"MZ",),
+    ".dll": (b"MZ",),
+    ".msi": (bytes.fromhex("D0CF11E0A1B11AE1"),),
+    ".pdf": (b"%PDF-",),
+    ".zip": (b"PK",),
+    ".apk": (b"PK",),
+    ".7z": (b"7z\xbc\xaf\x27\x1c",),
+    ".rar": (b"Rar!",),
+    ".gz": (b"\x1f\x8b",),
+}
+
+
+def looks_like_error_body(head: bytes, content_type: str, filename: str) -> bool:
+    """判断一段响应头是否像错误页。真正的文本类目标文件直接放行。"""
+    fn = (filename or "").lower()
+    if fn.endswith(_TEXT_TARGETS):
+        return False
+    low = (head or b"")[:8192].lower()
+    ctype = (content_type or "").lower()
+    if any(t in ctype for t in ("text/html", "text/plain", "application/json",
+                                "application/xml", "text/xml")):
+        return True
+    if any(m in low for m in _ERROR_MARKERS):
+        return True
+    stripped = low.lstrip()
+    if stripped.startswith(b"{") and any(
+            k in low for k in (b'"error"', b'"message"', b'"code"', b'"msg"')):
+        return True
+    return False
+
+
+def validate_download_file(path, filename: str, expected_size: int = 0):
+    """落盘前最后一道闸：错误页/损坏文件绝不能记成“完成”。"""
+    p = Path(path)
+    if not p.exists():
+        raise HttpError("下载文件未生成")
+    size = p.stat().st_size
+    if expected_size and size != expected_size:
+        raise HttpError(f"文件大小异常：实际 {size} 字节，预期 {expected_size} 字节")
+    if size < 64:
+        raise HttpError(f"文件只有 {size} 字节，疑似错误页")
+    with p.open("rb") as f:
+        head = f.read(8192)
+    if looks_like_error_body(head, "", filename):
+        raise HttpError("文件内容是错误页（登录/限流/拦截），未视为完成")
+    ext = Path(filename or p.name).suffix.lower()
+    magics = _BINARY_MAGIC.get(ext)
+    if magics and not any(m in head[:1024] for m in magics):
+        raise HttpError(f"文件头校验失败，疑似错误页或损坏（{ext}）")
+
+
+_DIGEST_LENGTHS = {"md5": 32, "sha1": 40, "sha256": 64, "sha512": 128}
+
+
+def parse_digest(value):
+    """把 GitHub 的 digest 字段转成 (算法, 十六进制)。支持 sha256:xxx 或裸哈希。"""
+    if not value:
+        return None
+    s = str(value).strip().lower()
+    algo = "sha256"
+    if ":" in s:
+        prefix, s = s.split(":", 1)
+        prefix = prefix.strip().lower().replace("-", "")
+        if prefix not in _DIGEST_LENGTHS:
+            return None
+        algo = prefix
+    h = re.sub(r"[^0-9a-f]", "", s.strip())
+    if len(h) != _DIGEST_LENGTHS.get(algo, 0):
+        return None
+    return algo, h
+
+
+def verify_file_digest(path, digest):
+    """校验落盘文件哈希；无 digest 时直接跳过。"""
+    parsed = parse_digest(digest)
+    if not parsed:
+        return None
+    algo, expected = parsed
+    h = hashlib.new(algo)
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    actual = h.hexdigest()
+    if actual != expected:
+        raise HttpError(
+            f"哈希校验失败：{algo} 期望 {expected[:16]}…，实际 {actual[:16]}…")
+    return algo, actual
+
+
 def probe_mirror(m: dict, url: str, chunk_kb=256, timeout=8, proxy=""):
     """返回 (ok, latency_ms, speed_mb)。只测一小段，最多占用 3.5 秒。"""
     chunk = max(64, chunk_kb) * 1024
@@ -935,6 +1051,11 @@ def probe_mirror(m: dict, url: str, chunk_kb=256, timeout=8, proxy=""):
             first = r.read(8192)
             ttfb = time.time() - t0
             got = len(first)
+            # 测速阶段就排除错误页，避免把返回 2.4 KB 拦截页的镜像评为“最快”
+            fname = urllib.parse.unquote(
+                urllib.parse.urlparse(target).path.rsplit("/", 1)[-1])
+            if looks_like_error_body(first, r.headers.get("Content-Type", ""), fname):
+                return False, 0, 0.0
             cap = t0 + 3.5
             while got < chunk and time.time() < cap:
                 b = r.read(min(32768, chunk - got))
@@ -1028,6 +1149,8 @@ def normalize_release(rel: dict) -> dict:
             "updated": a.get("updated_at") or a.get("created_at") or "",
             "url": a.get("browser_download_url") or "",
             "downloads": int(a.get("download_count") or 0),
+            # GitHub Release API 自 2025-06 起为资产提供 sha256 digest
+            "digest": a.get("digest") or a.get("sha256") or "",
         })
     assets.sort(key=lambda x: x["name"].lower())
     newest = max((a["updated"] for a in assets), default="") or rel.get("published_at") or ""
@@ -1148,13 +1271,15 @@ def segment_count(total, threads):
 
 
 class Task:
-    def __init__(self, url, filename, target: Path, repo="", mirror="", size_hint=0):
+    def __init__(self, url, filename, target: Path, repo="", mirror="", size_hint=0,
+                 digest=""):
         self.id = f"t{now_ms()}{int(time.time() * 1000) % 97}"
         self.url = url
         self.filename = filename
         self.target = Path(target)
         self.repo = repo
         self.size_hint = size_hint
+        self.expected_digest = digest or ""
         self.total = int(size_hint or 0)
         self.done = 0
         self.seg_done = []
@@ -1208,13 +1333,14 @@ class DownloadManager:
         self.lock = threading.RLock()
         self.on_change = on_change or (lambda: None)
 
-    def create(self, url, filename, target: Path, repo="", size_hint=0):
+    def create(self, url, filename, target: Path, repo="", size_hint=0, digest=""):
         target = Path(target)
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
         except Exception:
             pass
-        t = Task(url, filename, target, repo=repo, size_hint=size_hint)
+        t = Task(url, filename, target, repo=repo, size_hint=size_hint,
+                 digest=digest)
         with self.lock:
             self.tasks.insert(0, t)
         return t
@@ -1241,46 +1367,108 @@ class DownloadManager:
         self.pump()
 
     def _run(self, t: Task):
+        """一个任务 = 多轮自动恢复。单轮内的镜像故障由下层自己换镜像，
+        这里负责整轮失败后的续传/重下，避免一有波动就把任务判死。"""
+        success = False
+        last_error = None
+        # 整轮重试次数；下层还会按 failover_max 逐个换镜像，不用设太大
+        max_rounds = 4
+        # 内容已经错了，续传只会继续错下去，这些情况必须从头重下
+        bad_content_hints = (
+            "哈希校验失败", "错误页", "文件头校验", "文件只有",
+            "文件大小异常", "响应为空", "文件不完整",
+        )
         try:
             t.started_at = time.time()
             log_line("下载", f"开始 · {t.filename} · {t.url}")
-            mirrors = ranked_mirrors(self.state.mirrors)
-            if not mirrors:
-                raise HttpError("没有启用的镜像源")
-            size, supports_range, working = self._probe(t, mirrors)
-            t.total = size or t.total
-            if t.status == "canceled":
-                return
-            threads = int(self.state.config["threads"]) if self.state.config.get("segments") else 1
-            if supports_range and t.total and threads > 1:
-                self._download_segmented(t, working, threads)
-            else:
-                self._download_single(t, working)
-            if t.stop_evt.is_set():
-                return
-            if t.pause_evt.is_set():
-                t.status = "paused"
-                t.speed = 0
-                return
-            part_size = t.part.stat().st_size if t.part.exists() else 0
-            if t.total and part_size < t.total:
-                raise HttpError("文件不完整，请重试")
-            t.total = t.total or part_size
-            if t.part.exists():
-                os.replace(t.part, t.target)
-            t.done = t.total
-            t.status = "done"
-            t.finished_at = time.time()
-            t.speed = 0
-            self.state.add_history({
-                "id": t.id, "name": t.filename, "path": str(t.target),
-                "size": t.total, "ts": now_ms(), "mirror": t.mirror,
-                "repo": t.repo, "status": "done",
-            })
-            log_line("下载", f"完成 · {t.filename} · {fmt_size(t.total)} · "
-                             f"用时 {fmt_duration(t.elapsed)} · {t.mirror} · {t.segments} 段")
-            self.state.save()
-            self.on_change()
+            for round_no in range(1, max_rounds + 1):
+                if t.stop_evt.is_set():
+                    return
+                if t.pause_evt.is_set():
+                    t.status = "paused"
+                    t.speed = 0
+                    return
+                try:
+                    t.status = "probing"
+                    mirrors = ranked_mirrors(self.state.mirrors)
+                    if not mirrors:
+                        raise HttpError("没有启用的镜像源")
+                    size, supports_range, working = self._probe(t, mirrors)
+                    t.total = size or t.total
+                    if t.stop_evt.is_set():
+                        return
+                    if t.pause_evt.is_set():
+                        t.status = "paused"
+                        t.speed = 0
+                        return
+                    threads = int(self.state.config["threads"]) if self.state.config.get("segments") else 1
+                    if supports_range and t.total and threads > 1:
+                        self._download_segmented(t, working, threads)
+                    else:
+                        self._download_single(t, working)
+                    if t.stop_evt.is_set():
+                        return
+                    if t.pause_evt.is_set():
+                        t.status = "paused"
+                        t.speed = 0
+                        return
+                    part_size = t.part.stat().st_size if t.part.exists() else 0
+                    if t.total and part_size < t.total:
+                        raise HttpError("文件不完整")
+                    t.total = t.total or part_size
+                    if t.part.exists():
+                        # ★ 落盘前最后一道闸：2.4 KB / 6.8 KB 错误页到此必须现形
+                        validate_download_file(t.part, t.filename or t.target.name, t.total)
+                        if t.expected_digest:
+                            algo = (parse_digest(t.expected_digest) or ("sha256", ""))[0]
+                            log_line("校验", f"开始 · {t.filename} · {algo}")
+                            verify_file_digest(t.part, t.expected_digest)
+                            log_line("校验", f"通过 · {t.filename} · {algo}")
+                        os.replace(t.part, t.target)
+                    t.done = t.total
+                    t.status = "done"
+                    t.finished_at = time.time()
+                    t.speed = 0
+                    self.state.add_history({
+                        "id": t.id, "name": t.filename, "path": str(t.target),
+                        "size": t.total, "ts": now_ms(), "mirror": t.mirror,
+                        "repo": t.repo, "status": "done",
+                    })
+                    log_line("下载", f"完成 · {t.filename} · {fmt_size(t.total)} · "
+                                     f"用时 {fmt_duration(t.elapsed)} · {t.mirror} · {t.segments} 段")
+                    self.state.save()
+                    success = True
+                    break
+                except Exception as e:
+                    if t.stop_evt.is_set():
+                        return
+                    if t.pause_evt.is_set():
+                        t.status = "paused"
+                        t.speed = 0
+                        return
+                    last_error = e
+                    msg = str(e) or "下载失败"
+                    bad_content = any(h in msg for h in bad_content_hints)
+                    if bad_content:
+                        # 内容不可信：删掉 .part，清空分片状态，下一轮从头下
+                        try:
+                            t.part.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        with t.lock:
+                            t.seg_done = []
+                            t.seg_ranges = []
+                            t.done = 0
+                    if round_no >= max_rounds:
+                        break
+                    t.error = ""
+                    t.status = "running"
+                    action = "重新下载" if bad_content else "续传重试"
+                    log_line("重试", f"{t.filename} · 第 {round_no}/{max_rounds} 轮失败"
+                                     f"（{msg}），自动{action}…")
+                    time.sleep(min(1.2, 0.25 * round_no))
+            if not success:
+                raise last_error or HttpError("下载失败")
         except Exception as e:
             if t.stop_evt.is_set():
                 return
@@ -1300,7 +1488,6 @@ class DownloadManager:
             })
             log_line("下载", f"失败 · {t.filename} · {t.error}")
             self.state.save()
-            self.on_change()
         finally:
             t.threads = []
             self.pump()
@@ -1317,17 +1504,33 @@ class DownloadManager:
             try:
                 with make_opener(self.state.config["proxy"]).open(
                         req, timeout=int(self.state.config["timeout"])) as r:
+                    status = int(getattr(r, "status", 200) or 200)
                     cr = r.headers.get("Content-Range") or ""
                     cl = int(r.headers.get("Content-Length") or 0)
-                    size = 0
-                    if "/" in cr:
+                    ctype = r.headers.get("Content-Type") or ""
+                    filename = t.filename or t.target.name
+                    if status == 206 and "/" in cr:
                         try:
                             size = int(cr.rsplit("/", 1)[1])
                         except Exception:
                             size = 0
-                    if not size and r.status == 200 and cl:
-                        size = cl
-                    supports = "/" in cr and size > 0
+                        if size <= 0:
+                            raise HttpError("Content-Range 无效")
+                        supports = True
+                    elif status == 200:
+                        # ★ 关键修复：镜像可能无视 Range，直接返回 200 +
+                        #   2.4 KB / 6.8 KB 的登录、限流或 Cloudflare 拦截页。
+                        #   旧代码直接拿 Content-Length 当文件大小，于是错误页
+                        #   被当成“完整文件”。这里先校验响应体，再决定 size。
+                        head = r.read(8192)
+                        if not head:
+                            raise HttpError("响应为空")
+                        if looks_like_error_body(head, ctype, filename):
+                            raise HttpError("镜像返回错误页")
+                        size = cl or 0
+                        supports = False
+                    else:
+                        raise HttpError(f"HTTP {status}")
                     t.mirror = m["name"]
                     return size, supports, m
             except Exception as e:
@@ -1445,6 +1648,18 @@ class DownloadManager:
         pos = 0
         if t.part.exists() and self.state.config.get("resume"):
             pos = t.part.stat().st_size
+            # ★ 残留的 .part 可能是上次被 HTML 拦截页污染的那一份（367 字节
+            #   的「请到手机上访问」+ 后面拼着真正的文件）。直接续传只会继续
+            #   污染，所以先看首块，发现是 HTML 就删掉重下。
+            if pos:
+                try:
+                    with open(t.part, "rb") as pf:
+                        head = pf.read(8192)
+                    if looks_like_error_body(head, "", t.filename or t.target.name or ""):
+                        t.part.unlink()
+                        pos = 0
+                except OSError:
+                    pass
         fails = 0
         max_fail = int(self.state.config.get("failover_max", 5)) if self.state.config.get("failover") else 1
         while pos < (t.total or 10 ** 15):
@@ -1464,8 +1679,29 @@ class DownloadManager:
                         req, timeout=int(self.state.config["timeout"])) as r:
                     if r.status == 200 and pos:
                         pos = 0
+                    # ★ 首块校验：镜像可能返回 HTML 拦截页（「请到手机上访问」、
+                    #   登录页、限流页）。原来的代码会把它当文件头写进去，再用
+                    #   Range 续传把真正的文件追加在后面，结果是
+                    #   「HTML 前缀 + 缺开头的文件」——打不开（PDF 实测踩过：
+                    #   367 字节 HTML 覆盖了 %PDF 和第一个对象，整份作废）。
+                    #   对任何二进制格式都适用；只有目标本身就是网页/文本时才放行。
+                    first = b""
+                    if pos == 0:
+                        first = r.read(262144)
+                        if not first:
+                            raise HttpError("响应为空")
+                        ctype = r.headers.get("Content-Type") or ""
+                        fn = t.filename or t.target.name or ""
+                        if looks_like_error_body(first, ctype, fn):
+                            raise HttpError(
+                                "镜像返回错误页（登录/限流/拦截），换镜像")
                     mode = "ab" if pos else "wb"
                     with open(t.part, mode) as f:
+                        if first:
+                            f.write(first)
+                            pos += len(first)
+                            with t.lock:
+                                t.done = pos
                         t.mirror = m["name"]
                         while True:
                             if t.stop_evt.is_set():
@@ -1559,6 +1795,7 @@ class SpeedTestRunner:
         def run():
             ok_n = 0
             best = None
+            failed = []
             log_line("测速", f"开始 · {url} · {len(mir)} 个镜像 · 分片 {chunk} KB · 超时 {timeout}s")
             for m in mir:
                 if self.cancel_evt.is_set():
@@ -1575,10 +1812,14 @@ class SpeedTestRunner:
                         best = (m["name"], sp)
                     log_line("测速", f"成功 · {m['name']} · {lat} ms · {sp:.2f} MB/s")
                 else:
-                    log_line("测速", f"失败 · {m['name']} · 连续失败 {m['fail']} 次")
+                    # 单个镜像失败不刷屏，收尾时汇总成一行
+                    failed.append((m["name"], int(m.get("fail") or 0)))
                 if not self.cancel_evt.is_set():
                     self.on_result(m, ok, lat, sp)
             self.state.save()
+            if failed:
+                detail = "，".join(f"{n}×{c}" for n, c in failed)
+                log_line("测速", f"失败 {len(failed)} 个镜像：{detail}")
             tail = f" · 最快 {best[0]} {best[1]:.2f} MB/s" if best else " · 全部失败"
             log_line("测速", f"结束 · 成功 {ok_n}/{len(mir)}{tail}")
             if self.on_done and not self.cancel_evt.is_set():
@@ -1596,7 +1837,7 @@ class SpeedTestRunner:
 
 from PySide6.QtCore import (Qt, QTimer, QRect, QRectF, QPoint, QPointF, QSize, QByteArray,
                             QEasingCurve, QPropertyAnimation, QVariantAnimation, Signal, QObject,
-                            QCollator, QLocale)
+                            QCollator, QLocale, QEventLoop, QCoreApplication)
 from PySide6.QtGui import (QColor, QPainter, QPainterPath, QLinearGradient, QFont,
                            QPixmap, QIcon, QPen, QBrush, QFontMetrics, QCursor, QIntValidator)
 from PySide6.QtSvg import QSvgRenderer
@@ -2117,6 +2358,8 @@ class Check(QAbstractButton):
         self.setChecked(checked)
         self.setFixedSize(18, 18)
         self.setCursor(QCursor(Qt.PointingHandCursor))
+        # 不让自绘勾选框抢焦点，否则历史页会出现跳动的焦点框
+        self.setFocusPolicy(Qt.NoFocus)
         self.toggled.connect(self.update)
         if on_change:
             self.toggled.connect(lambda v: on_change(bool(v)))
@@ -2392,10 +2635,20 @@ class Toast(QLabel):
 
 class Dialog(QDialog):
     def __init__(self, parent, title, width=520):
-        super().__init__(parent)
+        # ★ 关键修复：调用方经常传页面里的子控件（如 HistoryPage）当 parent，
+        #   在 Windows 上会被当成独立顶层窗口，出现“有标题栏但内容空白”的
+        #   幽灵窗口。统一挂到真正的顶层主窗口。
+        top = parent.window() if parent is not None else None
+        super().__init__(top or parent)
         self.setWindowTitle(title)
         self.setModal(True)
-        self.setStyleSheet(build_qss())
+        self.setWindowFlags(Qt.Dialog | Qt.WindowTitleHint |
+                            Qt.WindowSystemMenuHint | Qt.MSWindowsFixedSizeDialogHint)
+        # 主窗口已经设置过全局样式表；这里再 set 一份会在 Windows 上造成
+        # 原生对话框只画标题栏、内容区全白的叠加问题。只在没有全局样式时兜底。
+        qapp = QApplication.instance()
+        if qapp is not None and not qapp.styleSheet():
+            self.setStyleSheet(build_qss())
         self.setMinimumWidth(width)
         self.root = QVBoxLayout(self)
         self.root.setContentsMargins(22, 20, 22, 18)
@@ -2410,6 +2663,16 @@ class Dialog(QDialog):
         if sub:
             box.addWidget(label(sub, 11.5, P["text3"], wrap=True))
         self.header.addLayout(box, 1)
+
+    def run(self):
+        """统一入口：先布局+绘制，再进模态循环，避免空白弹窗。"""
+        self.adjustSize()
+        self.setMinimumSize(self.sizeHint())
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        QApplication.processEvents()
+        return self.exec()
 
 
 def dialog_buttons(dlg, ok_text="确定", cancel_text="取消", on_ok=None, danger=False):
@@ -2429,51 +2692,183 @@ def dialog_buttons(dlg, ok_text="确定", cancel_text="取消", on_ok=None, dang
     return ok
 
 
+def overlay_dim_color():
+    """完全不透明的遮罩底色：避免 rgba 透明层触发 DWM 合成挂起。"""
+    bg = QColor(P["bg"])
+    fg = QColor(P["text"])
+    return QColor((bg.red() + fg.red()) // 2,
+                  (bg.green() + fg.green()) // 2,
+                  (bg.blue() + fg.blue()) // 2).name()
+
+
+class ChoiceOverlay(QFrame):
+    """主窗口内部的遮罩式选择框。
+
+    彻底不用 QDialog / 原生顶层窗口：Windows 上创建 QDialog 会触发 DWM
+    空白窗，甚至连带 Edge 一起崩。这里只是在主窗口上盖一层子控件。
+    """
+
+    def __init__(self, parent, title, message, options):
+        super().__init__(parent)
+        self.top = parent
+        self.choice = -1
+        self.loop = QEventLoop(self)
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setStyleSheet(f"background:{overlay_dim_color()};")
+        self.setGeometry(parent.rect())
+
+        card = QFrame(self)
+        card.setObjectName("card")
+        card.setStyleSheet(
+            f"QFrame#card{{background:{P['surface']};border:1px solid {P['line2']};"
+            f"border-radius:16px;}}")
+        card.setFixedWidth(560)
+        v = QVBoxLayout(card)
+        v.setContentsMargins(24, 20, 24, 16)
+        v.setSpacing(12)
+        v.addWidget(label(title, 17, P["text"], bold=True))
+        v.addWidget(label(message, 12.5, P["text2"], wrap=True))
+
+        for i, (name, sub, variant) in enumerate(options):
+            btn = QPushButton()
+            btn.setCursor(QCursor(Qt.PointingHandCursor))
+            btn.setMinimumHeight(58)
+            btn.setStyleSheet(
+                f"QPushButton{{background:{P['surface2']};border:1px solid {P['line']};"
+                f"border-radius:12px;text-align:left;padding:0 14px;}}"
+                f"QPushButton:hover{{border-color:{rgba(P['primary'],.5)};"
+                f"background:{rgba(P['primary'],.06)};}}")
+            lay = QHBoxLayout(btn)
+            lay.setContentsMargins(14, 0, 14, 0)
+            box = QVBoxLayout()
+            box.setSpacing(2)
+            box.addWidget(label(name, 13, P["text"], bold=True))
+            if sub:
+                box.addWidget(label(sub, 11, P["text3"]))
+            lay.addLayout(box, 1)
+            lay.addWidget(label("›", 18, P["text3"]))
+            btn.clicked.connect(lambda _=False, idx=i: self.pick(idx))
+            v.addWidget(btn)
+
+        cancel = button("取消", "plain")
+        cancel.clicked.connect(lambda _=False: self.pick(-1))
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(cancel)
+        v.addLayout(row)
+
+        card.adjustSize()
+        card.move(max(24, (parent.width() - card.width()) // 2),
+                  max(24, (parent.height() - card.height()) // 2))
+
+    def pick(self, idx):
+        self.choice = idx
+        # 不要在 clicked 信号栈内直接 quit 嵌套事件循环，放到下一个事件周期
+        QTimer.singleShot(0, self.loop.quit)
+
+    def run(self):
+        self.raise_()
+        self.show()
+        QApplication.processEvents()
+        self.loop.exec()
+        self.hide()
+        self.deleteLater()
+        return self.choice
+
+
 def ask_choice(parent, title, message, options):
     """options: [(标题, 说明, 变体)]，返回索引，-1 = 取消"""
-    dlg = Dialog(parent, title, 520)
-    dlg.add_title(title)
-    dlg.root.addWidget(label(message, 12.5, P["text2"], wrap=True))
-    result = {"i": -1}
-    for i, (name, sub, variant) in enumerate(options):
-        btn = QPushButton()
-        btn.setCursor(QCursor(Qt.PointingHandCursor))
-        btn.setMinimumHeight(58)
-        btn.setStyleSheet(
-            f"QPushButton{{background:{P['surface2']};border:1px solid {P['line']};border-radius:12px;text-align:left;padding:0 14px;}}"
-            f"QPushButton:hover{{border-color:{rgba(P['primary'],.5)};background:{rgba(P['primary'],.06)};}}")
-        lay = QHBoxLayout(btn)
-        lay.setContentsMargins(14, 0, 14, 0)
-        box = QVBoxLayout()
-        box.setSpacing(2)
-        box.addWidget(label(name, 13, P["text"], bold=True))
-        if sub:
-            box.addWidget(label(sub, 11, P["text3"]))
-        lay.addLayout(box, 1)
-        lay.addWidget(label("›", 18, P["text3"]))
-        btn.clicked.connect(lambda _=False, idx=i: (result.__setitem__("i", idx), dlg.accept()))
-        dlg.root.addWidget(btn)
-    cancel = button("取消", "plain")
-    cancel.clicked.connect(dlg.reject)
-    row = QHBoxLayout()
-    row.addStretch(1)
-    row.addWidget(cancel)
-    dlg.root.addLayout(row)
-    dlg.exec()
-    return result["i"]
+    top = parent.window() if parent is not None else QApplication.activeWindow()
+    if top is None:
+        top = QApplication.activeWindow()
+    if top is None:
+        # 极端兜底：没有主窗口时还是用老对话框，正常路径永远不会走到这里
+        dlg = Dialog(parent, title, 520)
+        dlg.add_title(title)
+        dlg.root.addWidget(label(message, 12.5, P["text2"], wrap=True))
+        result = {"i": -1}
+        for i, (name, sub, variant) in enumerate(options):
+            btn = button(name, "ghost", cb=lambda _=False, idx=i: (
+                result.__setitem__("i", idx), dlg.accept()))
+            dlg.root.addWidget(btn)
+        dlg.run()
+        return result["i"]
+    return ChoiceOverlay(top, title, message, options).run()
+
+
+class TextOverlay(QFrame):
+    """主窗口内部遮罩式输入框，同样不用原生 QDialog。"""
+
+    def __init__(self, parent, title, prompt, default="", placeholder=""):
+        super().__init__(parent)
+        self.loop = QEventLoop(self)
+        self.result = None
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setStyleSheet(f"background:{overlay_dim_color()};")
+        self.setGeometry(parent.rect())
+
+        card = QFrame(self)
+        card.setObjectName("card")
+        card.setStyleSheet(
+            f"QFrame#card{{background:{P['surface']};border:1px solid {P['line2']};"
+            f"border-radius:16px;}}")
+        card.setFixedWidth(480)
+        v = QVBoxLayout(card)
+        v.setContentsMargins(24, 20, 24, 16)
+        v.setSpacing(12)
+        v.addWidget(label(title, 17, P["text"], bold=True))
+        if prompt:
+            v.addWidget(label(prompt, 12.5, P["text3"], wrap=True))
+        self.ed = QLineEdit(default)
+        self.ed.setPlaceholderText(placeholder)
+        v.addWidget(self.ed)
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        cancel = button("取消", "plain")
+        cancel.clicked.connect(lambda _=False: self.done(None))
+        row.addWidget(cancel)
+        ok = button("确定", "primary")
+        ok.clicked.connect(lambda _=False: self.done(self.ed.text().strip()))
+        row.addWidget(ok)
+        v.addLayout(row)
+
+        card.adjustSize()
+        card.move(max(24, (parent.width() - card.width()) // 2),
+                  max(24, (parent.height() - card.height()) // 2))
+
+    def done(self, value):
+        self.result = value
+        QTimer.singleShot(0, self.loop.quit)
+
+    def run(self):
+        self.raise_()
+        self.show()
+        self.ed.setFocus()
+        QApplication.processEvents()
+        self.loop.exec()
+        self.hide()
+        self.deleteLater()
+        return self.result
 
 
 def ask_text(parent, title, prompt, default="", placeholder=""):
-    dlg = Dialog(parent, title, 480)
-    dlg.add_title(title, prompt)
-    ed = QLineEdit(default)
-    ed.setPlaceholderText(placeholder)
-    dlg.root.addWidget(ed)
-    dialog_buttons(dlg, "确定", "取消", on_ok=lambda: dlg.accept())
-    ed.setFocus()
-    if dlg.exec():
-        return ed.text().strip()
-    return None
+    top = parent.window() if parent is not None else QApplication.activeWindow()
+    if top is None:
+        top = QApplication.activeWindow()
+    if top is None:
+        dlg = Dialog(parent, title, 480)
+        dlg.add_title(title, prompt)
+        ed = QLineEdit(default)
+        ed.setPlaceholderText(placeholder)
+        dlg.root.addWidget(ed)
+        dialog_buttons(dlg, "确定", "取消", on_ok=lambda: dlg.accept())
+        ed.setFocus()
+        ok = dlg.run()
+        text = ed.text().strip() if ok else None
+        dlg.deleteLater()
+        return text
+    return TextOverlay(top, title, prompt, default, placeholder).run()
 # --------------------------------------------------------------------------
 # 页面基类
 # --------------------------------------------------------------------------
@@ -2493,6 +2888,7 @@ class PageBase(QWidget):
         self.hlay.setSpacing(12)
         outer.addWidget(self.head)
         self.scroll = QScrollArea()
+        self.scroll.setFocusPolicy(Qt.NoFocus)
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -3386,7 +3782,7 @@ class WatchCard(QFrame):
             self.app.toast("已取消标签筛选，显示这个版本的全部文件", "ok")
 
     def change_dir(self):
-        d = QFileDialog.getExistingDirectory(self, "选择这个项目的下载目录",
+        d = QFileDialog.getExistingDirectory(self.window(), "选择这个项目的下载目录",
                                              str(self.app.state.project_dir(self.w["repo"])))
         if d:
             self.w["dir"] = d
@@ -3421,7 +3817,7 @@ class WatchCard(QFrame):
 
     def open_versions(self):
         dlg = VersionDialog(self.app, self.w["repo"], self)
-        dlg.exec()
+        dlg.run()
         self.app.watch_page.rebuild()
         self.app.refresh_history()
 
@@ -4174,7 +4570,7 @@ class VersionDialog(Dialog):
         open_path(d)
 
     def change_dir(self):
-        d = QFileDialog.getExistingDirectory(self, "选择这个项目的下载目录",
+        d = QFileDialog.getExistingDirectory(self.window(), "选择这个项目的下载目录",
                                              str(self.app.state.project_dir(self.repo)))
         if d:
             w = self.app.state.watch_entry(self.repo)
@@ -4255,15 +4651,19 @@ class HistoryRow(QFrame):
         self.rec = rec
         self.page = page
         self.setObjectName("card")
+        self.setFocusPolicy(Qt.NoFocus)
         self.setStyleSheet(f"QFrame#card{{background:{P['surface']};border:1px solid {P['line']};border-radius:12px;}}")
         h = QHBoxLayout(self)
         h.setContentsMargins(12, 10, 12, 10)
         h.setSpacing(10)
 
+        # ★ 必须先有父控件再 setVisible：否则 Qt 会把它当顶层窗口创建，
+        #   在屏幕中间留下一个 31x54 的闪烁小窗，并阻塞 UI 线程。
         self.check = Check(page.selected.get(rec.get("id"), False),
-                           lambda v: page.toggle_select(rec.get("id"), v))
-        self.check.setVisible(page.picking)
+                           lambda v: page.toggle_select(rec.get("id"), v),
+                           parent=self)
         h.addWidget(self.check)
+        self.check.setVisible(page.picking)
 
         ic = QLabel()
         ic.setFixedSize(34, 34)
@@ -4293,6 +4693,8 @@ class HistoryRow(QFrame):
         op = icon_button("external", 30, "打开文件", self.open_file)
         fo = icon_button("folder", 30, "打开所在文件夹", self.open_folder)
         de = icon_button("trash", 30, "删除", self.remove)
+        for b in (op, fo, de):
+            b.setFocusPolicy(Qt.NoFocus)
         h.addWidget(op)
         h.addWidget(fo)
         h.addWidget(de)
@@ -4329,8 +4731,11 @@ class HistoryPage(PageBase):
         rh.setContentsMargins(0, 0, 0, 0)
         rh.setSpacing(8)
         self.pick_chip = chip("选择", False, self.toggle_pick)
+        self.pick_chip.setFocusPolicy(Qt.NoFocus)
         rh.addWidget(self.pick_chip)
-        rh.addWidget(icon_button("trash", 34, "清空记录", self.ask_clear_all))
+        clear_all = icon_button("trash", 34, "清空记录", self.ask_clear_all)
+        clear_all.setFocusPolicy(Qt.NoFocus)
+        rh.addWidget(clear_all)
         self.build_header("下载记录", "共 0 条 · 保存在本机", right)
 
         chips = QHBoxLayout()
@@ -4338,6 +4743,7 @@ class HistoryPage(PageBase):
         self.filters = {}
         for key, text in (("all", "全部"), ("done", "已完成"), ("error", "失败"), ("canceled", "已取消")):
             c = chip(text, key == "all")
+            c.setFocusPolicy(Qt.NoFocus)
             c.clicked.connect(lambda _=False, k=key: self.set_filter(k))
             self.filters[key] = c
             chips.addWidget(c)
@@ -4361,12 +4767,23 @@ class HistoryPage(PageBase):
         self.sel_info = label("已选 0 条", 11.5, P["text2"])
         bh.addWidget(self.sel_info)
         bh.addStretch(1)
-        allb = button("全选", "ghost", cb=self.select_all)
-        allb.setFixedHeight(30)
-        bh.addWidget(allb)
-        delb = button("删除选中", "danger", cb=lambda: self.ask_delete(list(self.selected)))
-        delb.setFixedHeight(30)
-        bh.addWidget(delb)
+        self.pending_delete_ids = []
+        self.pending_clear = False
+        self.all_btn = button("全选", "ghost", cb=self.select_all)
+        # clicked 会传 bool checked；begin_delete 的第一个可选参数会被误用成 ids，
+        # 必须用 lambda 吞掉这个 bool，否则会报 TypeError: 'bool' object is not iterable
+        self.del_btn = button("删除选中", "danger", cb=lambda _=False: self.begin_delete())
+        self.only_rec_btn = button("只删记录", "danger", cb=lambda: self.finish_delete(False))
+        self.with_file_btn = button("连文件一起删", "danger", cb=lambda: self.finish_delete(True))
+        self.cancel_del_btn = button("取消", "ghost", cb=self.cancel_delete)
+        for b in (self.all_btn, self.del_btn, self.only_rec_btn,
+                  self.with_file_btn, self.cancel_del_btn):
+            b.setFixedHeight(30)
+            b.setFocusPolicy(Qt.NoFocus)
+            bh.addWidget(b)
+        self.only_rec_btn.hide()
+        self.with_file_btn.hide()
+        self.cancel_del_btn.hide()
         self.bar.hide()
         bar_wrap = QWidget()
         bwl = QHBoxLayout(bar_wrap)
@@ -4375,6 +4792,8 @@ class HistoryPage(PageBase):
         self.outer.addWidget(bar_wrap)
 
     def rebuild(self):
+        # 保留滚动位置，避免刷新后列表跳回顶部
+        scroll_y = self.scroll.verticalScrollBar().value()
         while self.list_box.count():
             it = self.list_box.takeAt(0)
             w = it.widget()
@@ -4391,14 +4810,15 @@ class HistoryPage(PageBase):
             self.rows.append(row)
         total = len(self.app.state.history)
         self.count.setText("" if self.filter == "all" else f"筛选出 {len(recs)} 条")
-        self.sub_label.setText(f"共 {total} 条 · 保存在本机" if not self.picking
-                               else f"已选 {len(self.selected)} 条 · 点「选择」退出多选")
         self.empty.setVisible(not recs)
         self.sel_info.setText(f"已选 {len(self.selected)} 条")
-        self.sub_label.setText(f"已选 {len(self.selected)} 条 · 点「选择」退出多选")
         self.bar.setVisible(self.picking and bool(self.app.state.history))
-        self.sub_label.setText(f"共 {len(self.app.state.history)} 条 · 保存在本机" if not self.picking
-                               else f"已选 {len(self.selected)} 条 · 点「选择」退出多选")
+        self.sub_label.setText(
+            f"已选 {len(self.selected)} 条 · 点「选择」退出多选" if self.picking
+            else f"共 {total} 条 · 保存在本机")
+        if self.pending_delete_ids:
+            self._set_confirm_ui(True, len(self.pending_delete_ids), self.pending_clear)
+        self.scroll.verticalScrollBar().setValue(scroll_y)
 
     def set_filter(self, key):
         self.filter = key
@@ -4407,11 +4827,22 @@ class HistoryPage(PageBase):
         self.rebuild()
 
     def toggle_pick(self):
+        # 只切换已有行的勾选框，不整页重建；否则焦点会在重建时乱跳，
+        # 表现为屏幕中间出现一个跳动的方框。
         self.picking = not self.picking
         self.pick_chip.setChecked(self.picking)
         if not self.picking:
             self.selected.clear()
-        self.rebuild()
+        for row in self.rows:
+            row.check.setVisible(self.picking)
+        self.sel_info.setText(f"已选 {len(self.selected)} 条")
+        self.sub_label.setText(f"已选 {len(self.selected)} 条 · 点「选择」退出多选"
+                               if self.picking else
+                               f"共 {len(self.app.state.history)} 条 · 保存在本机")
+        self.bar.setVisible(self.picking and bool(self.app.state.history))
+        fw = QApplication.focusWidget()
+        if fw is not None:
+            fw.clearFocus()
 
     def toggle_select(self, rid, on):
         if on:
@@ -4431,38 +4862,69 @@ class HistoryPage(PageBase):
             self.selected = {r.get("id"): True for r in recs}
         self.rebuild()
 
-    def ask_delete(self, ids, single=False):
+    # ---- 删除：底部栏内联二次确认，零弹窗 / 零遮罩 / 零嵌套事件循环 ----
+    def _set_confirm_ui(self, confirming, n=0, clear=False):
+        self.all_btn.setVisible(not confirming)
+        self.del_btn.setVisible(not confirming)
+        self.only_rec_btn.setVisible(confirming)
+        self.with_file_btn.setVisible(confirming)
+        self.cancel_del_btn.setVisible(confirming)
+        if confirming:
+            self.bar.show()
+            self.sel_info.setText(f"确认删除 {n} 条记录？")
+            self.sub_label.setText("在下方选择删除方式，或点「取消」")
+        else:
+            self.sel_info.setText(f"已选 {len(self.selected)} 条")
+
+    def begin_delete(self, ids=None):
+        if ids is None:
+            ids = list(self.selected)
         ids = [i for i in ids if i]
         if not ids:
             self.app.toast("先选中要删除的记录", "warn")
             return
-        n = len(ids)
-        title = "删除这条记录" if single else f"删除 {n} 条记录"
-        idx = ask_choice(self, title, "只删记录不会动文件；一起删会把磁盘上的文件也删掉，删除后不能恢复。",
-                         [("只删记录", "列表里不再显示，文件保留", ""),
-                          ("记录和文件一起删", "同时删除磁盘上的文件", "danger")])
-        if idx < 0:
-            return
-        self.app.state.delete_history(ids, remove_files=(idx == 1))
-        self.selected.clear()
-        self.rebuild()
-        self.app.refresh_history()
-        self.app.toast("已删除" if idx == 1 else "已删除记录", "ok")
+        self.pending_delete_ids = ids
+        self.pending_clear = False
+        self._set_confirm_ui(True, len(ids))
+
+    def ask_delete(self, ids, single=False):
+        # 保留旧调用签名（行内删除按钮），实际走内联确认
+        self.begin_delete(ids)
 
     def ask_clear_all(self):
         if not self.app.state.history:
             self.app.toast("还没有记录", "warn")
             return
-        idx = ask_choice(self, "清空下载记录", f"共 {len(self.app.state.history)} 条记录，清空后不能恢复。",
-                         [("只清空记录", "磁盘上的文件保留", ""),
-                          ("记录和文件一起删", "会删掉这些记录指向的所有文件", "danger")])
-        if idx < 0:
+        self.pending_delete_ids = [h.get("id") for h in self.app.state.history]
+        self.pending_clear = True
+        self._set_confirm_ui(True, len(self.pending_delete_ids), clear=True)
+
+    def finish_delete(self, remove_files):
+        ids = self.pending_delete_ids
+        if not ids:
             return
-        ids = [h.get("id") for h in self.app.state.history]
-        self.app.state.delete_history(ids, remove_files=(idx == 1))
+        self.pending_delete_ids = []
+        self.pending_clear = False
+        self.selected.clear()
+        self._set_confirm_ui(False)
+        # 点击信号里只做状态切换；删记录、写盘、重建列表都挪到下一个事件周期，
+        # 避免 UI 线程在信号栈内做重活。
+        QTimer.singleShot(0, lambda: self._do_delete(ids, remove_files))
+
+    def _do_delete(self, ids, remove_files):
+        try:
+            self.app.state.delete_history(ids, remove_files=remove_files)
+            self.app.refresh_history()
+            self.app.toast("已删除" if remove_files else "已删除记录", "ok")
+        except Exception as e:
+            log_line("异常", f"删除记录失败 · {e}")
+            self.app.refresh_history()
+
+    def cancel_delete(self):
+        self.pending_delete_ids = []
+        self.pending_clear = False
+        self._set_confirm_ui(False)
         self.rebuild()
-        self.app.refresh_history()
-        self.app.toast("已清空", "ok")
 
     def on_show(self):
         self.rebuild()
@@ -4863,7 +5325,7 @@ class SettingsPage(PageBase):
         return s + "  ›"
 
     def pick_root(self):
-        d = QFileDialog.getExistingDirectory(self, "选择默认下载目录", self.cfg()["download_root"])
+        d = QFileDialog.getExistingDirectory(self.window(), "选择默认下载目录", self.cfg()["download_root"])
         if d:
             self.cfg()["download_root"] = d
             self.save()
@@ -4969,7 +5431,7 @@ class SettingsPage(PageBase):
 
     def remove_format(self, ext):
         from PySide6.QtWidgets import QMessageBox
-        ok = QMessageBox.question(self, "删除格式", f"从菜单里删掉 {ext.upper()}？\n"
+        ok = QMessageBox.question(self.window(), "删除格式", f"从菜单里删掉 {ext.upper()}？\n"
                                   "只影响以后的选择，已下载的文件不动。")
         if ok != QMessageBox.Yes:
             return
@@ -5321,6 +5783,11 @@ class AppWindow(QMainWindow):
         for p in (self.home_page, self.watch_page, self.history_page,
                   self.mirrors_page, self.settings_page):
             self.stack.addWidget(p)
+        # 历史页没有任何文本输入；显式关掉输入法事件，避免第三方 IME
+        # （讯飞 TSF）在点击时插入光标指示器并拖垮 GUI 进程。
+        self.history_page.setAttribute(Qt.WA_InputMethodEnabled, False)
+        for w in self.history_page.findChildren(QWidget):
+            w.setAttribute(Qt.WA_InputMethodEnabled, False)
         h.addWidget(self.stack, 1)
         self.setCentralWidget(root)
         self.toast_widget = Toast(root)
@@ -5334,6 +5801,10 @@ class AppWindow(QMainWindow):
     def switch_page(self, idx, force=False):
         if idx == self.stack.currentIndex() and not force:
             return
+        # 切页时清掉旧页焦点，避免 URL 输入框光标/焦点框跟着跑到别的页面
+        fw = QApplication.focusWidget()
+        if fw is not None:
+            fw.clearFocus()
         self.stack.setCurrentIndex(idx)
         self.sidebar.set_active(idx)
         page = self.stack.currentWidget()
@@ -5449,7 +5920,8 @@ class AppWindow(QMainWindow):
                     elif batch_choice is None and rule == "ask":
                         path = unique_path(path)
                 t = self.dm.create(a["url"], path.name, path, repo=repo,
-                                   size_hint=a.get("size", 0))
+                                   size_hint=a.get("size", 0),
+                                   digest=a.get("digest", ""))
                 t.tag = tag
                 self.home_page.add_task(t)
                 made += 1
@@ -5475,6 +5947,17 @@ class AppWindow(QMainWindow):
     def refresh_history(self):
         if hasattr(self, "history_page"):
             self.history_page.rebuild()
+
+    def close_stray_dialogs(self):
+        """关掉所有非主窗口的顶层对话框，清掉 Windows 上可能残留的空白幽灵窗。"""
+        try:
+            for w in list(QApplication.topLevelWidgets()):
+                if w is self or not w.isVisible():
+                    continue
+                if isinstance(w, (QDialog, QMessageBox)) or (w.windowFlags() & Qt.Dialog):
+                    w.close()
+        except Exception:
+            pass
 
     # ---- 测速 ----
     def before_speed(self, url, after, hint="先测速，挑出最快的镜像再开始下载…"):
@@ -5663,7 +6146,131 @@ def _install_excepthook(app):
     sys.excepthook = hook
 
 
+def parse_cli_args(argv):
+    """解析无 GUI 下载参数；没有 --url 就返回 None，继续启动 GUI。"""
+    opts = {"url": "", "out": "", "filename": "", "formats": [], "token": ""}
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--headless", "--no-gui", "--cli"):
+            opts["headless"] = True
+            i += 1
+        elif a.startswith("--url="):
+            opts["url"] = a[6:]
+            i += 1
+        elif a in ("--url", "-u") and i + 1 < len(argv):
+            opts["url"] = argv[i + 1]
+            i += 2
+        elif a.startswith("--out="):
+            opts["out"] = a[6:]
+            i += 1
+        elif a in ("--out", "-o") and i + 1 < len(argv):
+            opts["out"] = argv[i + 1]
+            i += 2
+        elif a.startswith("--filename="):
+            opts["filename"] = a[11:]
+            i += 1
+        elif a in ("--filename", "-f") and i + 1 < len(argv):
+            opts["filename"] = argv[i + 1]
+            i += 2
+        elif a.startswith("--format="):
+            opts["formats"] = [x for x in a[9:].split(",") if x]
+            i += 1
+        elif a in ("--format",) and i + 1 < len(argv):
+            opts["formats"] = [x for x in argv[i + 1].split(",") if x]
+            i += 2
+        elif a.startswith("--token="):
+            opts["token"] = a[8:]
+            i += 1
+        elif a in ("--token",) and i + 1 < len(argv):
+            opts["token"] = argv[i + 1]
+            i += 2
+        else:
+            i += 1
+    if not opts["url"]:
+        return None
+    opts["headless"] = True
+    return opts
+
+
+def run_headless(opts):
+    """后台无 GUI 下载：只写日志，不创建任何窗口。返回进程退出码。"""
+    qapp = QCoreApplication.instance() or QCoreApplication(sys.argv)
+    qapp.setApplicationName(APP_NAME)
+    qapp.setOrganizationName("LightMirror")
+    st = State()
+    set_theme(st.config.get("theme", "dark"))
+    log_line("启动", f"{APP_NAME} {APP_VERSION} · build {BUILD_NO} · 命令行后台模式")
+    try:
+        parsed = parse_github(opts["url"])
+        if not parsed:
+            log_line("命令行", f"无法识别链接：{opts['url']}")
+            return 2
+        root = Path(opts.get("out") or st.config.get("download_root") or
+                    (Path.home() / "Downloads"))
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        dm = DownloadManager(st)
+        tasks = []
+        if parsed.kind == "repo":
+            raw = sort_raw_releases(api_releases(
+                parsed.slug, token=opts.get("token", ""),
+                proxy=st.config.get("proxy", ""),
+                timeout=int(st.config.get("timeout", 15))))
+            if not raw:
+                log_line("命令行", f"{parsed.slug} 没有可用 Release")
+                return 2
+            rel = normalize_release(raw[0])
+            assets = filter_assets(rel.get("assets") or [],
+                                   opts.get("formats") or st.config.get("formats"))
+            for asset in assets:
+                tasks.append(dm.create(
+                    asset.get("url", ""), asset.get("name", ""),
+                    root / asset.get("name", ""), repo=parsed.slug,
+                    size_hint=asset.get("size", 0), digest=asset.get("digest", "")))
+        else:
+            filename = (opts.get("filename") or parsed.filename or
+                        os.path.basename(urllib.parse.urlparse(parsed.url).path))
+            if not filename:
+                filename = "download"
+            tasks.append(dm.create(parsed.url, filename, root / filename,
+                                   repo=parsed.slug, size_hint=parsed.size))
+
+        if not tasks:
+            log_line("命令行", "没有匹配到可下载的文件，可用 --format 指定格式")
+            return 2
+
+        for t in tasks:
+            dm.start(t)
+
+        loop = QEventLoop(qapp)
+        timer = QTimer(qapp)
+
+        def check_done():
+            if all(t.status in ("done", "error", "canceled", "paused") for t in tasks):
+                loop.quit()
+
+        timer.timeout.connect(check_done)
+        timer.start(200)
+        QTimer.singleShot(0, check_done)
+        loop.exec()
+        timer.stop()
+
+        ok = all(t.status == "done" for t in tasks)
+        log_line("命令行", f"任务结束 · 成功 {sum(1 for t in tasks if t.status == 'done')}"
+                           f"/{len(tasks)} · 退出码 {0 if ok else 1}")
+        return 0 if ok else 1
+    except Exception as e:
+        log_line("命令行", f"后台下载失败：{type(e).__name__}: {e}")
+        return 3
+
+
 def main():
+    cli = parse_cli_args(sys.argv[1:])
+    if cli is not None:
+        sys.exit(run_headless(cli))
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setOrganizationName("LightMirror")
