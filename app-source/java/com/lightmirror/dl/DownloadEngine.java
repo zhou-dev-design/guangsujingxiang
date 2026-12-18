@@ -291,7 +291,9 @@ public class DownloadEngine {
 
         int attempts = Math.min(maxAttempts, t.ranked.size());
         Exception last = null;
-        int throttleStreak = 0;
+        // 单个镜像内遇到限流时，最多原地重试几次（等冷却后再试同一个镜像），
+        // 而不是一被限流就换下一个——换了一圈往往又回来，且每个镜像只试一次太容易失败。
+        final int throttleRetryPerMirror = 6;
         for (int i = 0; i < attempts; i++) {
             if (t.cancelFlag) {
                 cleanup(part);
@@ -303,38 +305,52 @@ public class DownloadEngine {
             t.mirrorName = m.name;
             t.attempt = i + 1;
             notifyMirror(t, m.name, i + 1);
-            // 连续限流：先把分段降到 1（少开连接），再按 Retry-After 等待
-            if (throttleStreak > 0 && multiThread) {
-                segments = 1;
-                if (throttleStreak == 1) {
-                    notifyState(t, State.RUNNING, "遇到限流，自动降为单连接并退避");
+            int localThrottle = 0;
+            while (true) {
+                if (t.cancelFlag) {
+                    cleanup(part);
+                    t.state = State.CANCELLED;
+                    notifyState(t, State.CANCELLED, "已取消");
+                    return;
                 }
-            }
-            try {
-                fetch(t, m, part);
-                throttleStreak = 0;
-                wipeParts(part);   // 单连接完成时清掉上一次留下的分片
-                if (target.exists() && !target.delete()) throw new IOException("同名文件被占用");
-                if (!part.renameTo(target)) throw new IOException("重命名失败");
-                t.file = target;
-                t.got = target.length();
-                t.total = t.got;
-                t.state = State.DONE;
-                notifyDone(t, target, m.name);
-                return;
-            } catch (CancelledException ce) {
-                cleanup(part);
-                t.state = State.CANCELLED;
-                notifyState(t, State.CANCELLED, "已取消");
-                return;
-            } catch (ThrottledException te) {
-                last = te;
-                throttleStreak++;
-                notifyState(t, State.RUNNING, "镜像限流 " + te.getMessage());
-                sleep(Math.min(te.retryAfterMs, 30000L));
-            } catch (Exception e) {
-                last = e;
-                // 保留分片 / .part，换下一个镜像续传
+                // 同一镜像连续限流：先把分段降到 1（少开连接），降低触发概率
+                if (localThrottle > 0 && multiThread) {
+                    segments = 1;
+                }
+                try {
+                    fetch(t, m, part);
+                    wipeParts(part);   // 单连接完成时清掉上一次留下的分片
+                    if (target.exists() && !target.delete()) throw new IOException("同名文件被占用");
+                    if (!part.renameTo(target)) throw new IOException("重命名失败");
+                    t.file = target;
+                    t.got = target.length();
+                    t.total = t.got;
+                    t.state = State.DONE;
+                    notifyDone(t, target, m.name);
+                    return;
+                } catch (CancelledException ce) {
+                    cleanup(part);
+                    t.state = State.CANCELLED;
+                    notifyState(t, State.CANCELLED, "已取消");
+                    return;
+                } catch (ThrottledException te) {
+                    last = te;
+                    localThrottle++;
+                    if (localThrottle <= throttleRetryPerMirror) {
+                        notifyState(t, State.RUNNING, "镜像 " + m.name + " 限流，"
+                                + (te.retryAfterMs / 1000) + " 秒后重试（"
+                                + localThrottle + "/" + throttleRetryPerMirror + "）");
+                        sleep(Math.min(te.retryAfterMs, 30000L));
+                        continue;   // ★ 原地重试同一个镜像
+                    }
+                    // 这个镜像连续限流太多次，换下一个镜像
+                    notifyState(t, State.RUNNING, m.name + " 持续限流，换下一个镜像");
+                    break;
+                } catch (Exception e) {
+                    last = e;
+                    // 非限流错误：保留分片 / .part，换下一个镜像续传
+                    break;
+                }
             }
         }
         if (t.cancelFlag) {
@@ -544,6 +560,7 @@ public class DownloadEngine {
                 joinAll(workers);
                 if (e instanceof CancelledException) throw new CancelledException();
                 if (e instanceof RangeUnsupported) throw new RangeUnsupported();
+                if (e instanceof ThrottledException) throw (ThrottledException) e;
                 throw new IOException(e.getMessage() == null ? "分片下载失败" : e.getMessage());
             }
             if (t.cancelFlag) {
@@ -596,6 +613,7 @@ public class DownloadEngine {
         if (e != null) {
             if (e instanceof CancelledException) throw new CancelledException();
             if (e instanceof RangeUnsupported) throw new RangeUnsupported();
+            if (e instanceof ThrottledException) throw (ThrottledException) e;
             throw new IOException(e.getMessage() == null ? "分片下载失败" : e.getMessage());
         }
         for (int i = 0; i < n; i++) {
@@ -608,11 +626,11 @@ public class DownloadEngine {
         merge(segDir, part, n, total);
     }
 
-    /** 单段下载：断了就从分片文件当前长度续上，最多试 3 次 */
+    /** 单段下载：断了就从分片文件当前长度续上，限流按 Retry-After 等待并重试 */
     private void downloadRange(Task t, String url, File seg, long start, long end,
                                AtomicLong done) throws IOException {
         IOException last = null;
-        for (int attempt = 0; attempt < 3; attempt++) {
+        for (int attempt = 0; attempt < 5; attempt++) {
             if (t.cancelFlag) throw new CancelledException();
             long have = seg.exists() ? seg.length() : 0;
             if (start + have > end) return;                 // 这段已经齐了
@@ -621,12 +639,19 @@ public class DownloadEngine {
                 return;
             } catch (RangeUnsupported | CancelledException e) {
                 throw e;
+            } catch (ThrottledException te) {
+                // ★ 限流不能被当成普通错误：按 Retry-After 真正等待后重试同一地址
+                last = te;
+                if (t.cancelFlag) throw new CancelledException();
+                notifyState(t, State.RUNNING, "分片遇限流，等待 " + (te.retryAfterMs / 1000) + " 秒后重试");
+                sleep(Math.min(te.retryAfterMs, 30000L));
             } catch (IOException e) {
                 last = e;
                 if (t.cancelFlag) throw new CancelledException();
                 sleep(300L * (attempt + 1));
             }
         }
+        // 最后一次若是限流，原样抛出，交给上层换镜像
         throw last == null ? new IOException("分片下载失败") : last;
     }
 
