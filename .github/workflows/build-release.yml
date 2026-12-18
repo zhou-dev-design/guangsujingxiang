@@ -40,14 +40,19 @@ jobs:
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
 
-          SM="$(find "$SDK" -type f -name sdkmanager 2>/dev/null | head -1 || true)"
-          if [ -n "$SM" ]; then
-            chmod +x "$SM" || true
-            yes | "$SM" --sdk_root="$SDK" --licenses >/dev/null 2>&1 || true
-            # 优先 36，装不上就退回 35；构建脚本自己挑已装的最高版本
-            "$SM" --sdk_root="$SDK" "platforms;android-36" "build-tools;36.0.0" \
-              || "$SM" --sdk_root="$SDK" "platforms;android-35" "build-tools;35.0.0" \
-              || true
+          # runner 预装的 platform/build-tools 已够 build-apk.sh 用（脚本自己挑最高版本）。
+          # 只有确实缺时才调 sdkmanager，避免在预装 SDK 上下载卡住好几分钟。
+          HAS_PLATFORM="$(find "$SDK/platforms" -maxdepth 1 -type d -name 'android-*' 2>/dev/null | head -1 || true)"
+          HAS_BT="$(find "$SDK/build-tools" -maxdepth 1 -type d -name '[0-9]*' 2>/dev/null | head -1 || true)"
+          if [ -z "$HAS_PLATFORM" ] || [ -z "$HAS_BT" ]; then
+            SM="$(find "$SDK" -type f -name sdkmanager 2>/dev/null | head -1 || true)"
+            if [ -n "$SM" ]; then
+              chmod +x "$SM" || true
+              yes | "$SM" --sdk_root="$SDK" --licenses >/dev/null 2>&1 || true
+              "$SM" --sdk_root="$SDK" "platforms;android-36" "build-tools;36.0.0" \
+                || "$SM" --sdk_root="$SDK" "platforms;android-35" "build-tools;35.0.0" \
+                || true
+            fi
           fi
           echo "--- build-tools ---"; ls "$SDK/build-tools" 2>/dev/null || true
           echo "--- platforms ---";   ls "$SDK/platforms" 2>/dev/null || true
