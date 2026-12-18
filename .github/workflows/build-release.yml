@@ -172,7 +172,7 @@ jobs:
 
           | 文件 | 说明 |
           | --- | --- |
-          | `LightMirror-2.0.7.apk` | **安卓端**原版，直接安装（minSdk 29 / targetSdk 36） |
+          | `LightMirror-2.0.8.apk` | **安卓端**原版，直接安装（minSdk 29 / targetSdk 36） |
           | `LightMirror-Desktop-2.4.23.exe` | **电脑端** Python + PySide6 单文件版，38 MB |
           | `LightMirror-Desktop-3.0.0-rust.exe` | **电脑端** Rust + Tauri 便携版，5.4 MB，免安装 |
 
