@@ -3024,8 +3024,10 @@ public class MainActivity extends Activity {
                 })
                 .setNeutralButton("获取方法", (d, w) -> {
                     try {
-                        startActivity(new android.content.Intent(android.net.Uri.parse(
-                                "https://github.com/settings/tokens/new")));
+                        android.content.Intent i = new android.content.Intent(
+                                android.content.Intent.ACTION_VIEW,
+                                android.net.Uri.parse("https://github.com/settings/tokens/new"));
+                        startActivity(i);
                     } catch (Exception e) {
                         toast("无法打开浏览器");
                     }
