@@ -120,6 +120,7 @@ public class MainActivity extends Activity {
 
         resolveColors();
         mirrors = MirrorCatalog.load(this);
+        ReleaseChecker.init(this);   // 载入 GitHub Token，避免 API 429
         engine = DownloadEngine.get();
         applyEnginePrefs();
 
@@ -2660,6 +2661,9 @@ public class MainActivity extends Activity {
         // 历史页显示多少条
         findViewById(R.id.rowHistoryMax).setOnClickListener(v -> openHistoryMaxDialog());
 
+        // GitHub Token：缓解未登录 API 429
+        findViewById(R.id.rowGithubToken).setOnClickListener(v -> openTokenDialog());
+
         // 测速结果复用周期
         findViewById(R.id.rowTtl).setOnClickListener(v -> {
             if (!Settings.cacheRank(this)) {
@@ -2980,7 +2984,54 @@ public class MainActivity extends Activity {
         setText(R.id.historyMaxValue, hist + " 条 ›");
         setText(R.id.historyMaxSub, "列表最多显示 " + hist + " 条，调小不会删掉记录");
 
+        String token = Settings.githubToken(this);
+        setText(R.id.tokenValue, token.isEmpty() ? "设置 ›" : "已设置 ›");
+        setText(R.id.tokenSub, token.isEmpty()
+                ? "未设置：API 每小时 60 次，容易 429"
+                : "已启用：API 每小时 5000 次");
+
         paintWatchMode();
+    }
+
+    /** GitHub Token 输入：只存本机，缓解未登录 API 的 429 限流 */
+    private void openTokenDialog() {
+        android.widget.EditText et = new android.widget.EditText(this);
+        et.setSingleLine(true);
+        et.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        et.setText(Settings.githubToken(this));
+        et.setSelection(et.getText().length());
+        et.setHint("ghp_... 或 github_pat_...");
+        et.setPadding(dp(12), dp(10), dp(12), dp(10));
+        et.setBackgroundResource(R.drawable.bg_input);
+        LinearLayout box = new LinearLayout(this);
+        box.setPadding(dp(20), dp(8), dp(20), 0);
+        box.addView(et, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        new AlertDialog.Builder(this)
+                .setTitle("GitHub Token")
+                .setMessage("只存本机，不上传。设置后 API 额度从每小时 60 次升到 5000 次，能大幅减少 429。\n"
+                        + "在 GitHub → Settings → Developer settings → Personal access tokens 创建，"
+                        + "勾 public_repo 权限即可。")
+                .setView(box)
+                .setPositiveButton("保存", (d, w) -> {
+                    String v = et.getText().toString().trim();
+                    Settings.setGithubToken(this, v);
+                    ReleaseChecker.init(this);
+                    paintSettingValues();
+                    toast(v.isEmpty() ? "已清空 Token" : "Token 已保存");
+                })
+                .setNeutralButton("获取方法", (d, w) -> {
+                    try {
+                        startActivity(new android.content.Intent(android.net.Uri.parse(
+                                "https://github.com/settings/tokens/new")));
+                    } catch (Exception e) {
+                        toast("无法打开浏览器");
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     /**

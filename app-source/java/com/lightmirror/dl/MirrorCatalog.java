@@ -18,21 +18,24 @@ public final class MirrorCatalog {
     private static final String KEY = "catalog_v1";
     private static final String KEY_MIGRATED = "catalog_migrated_v2";
     private static final String KEY_REMOVED = "catalog_removed_v1";
+    private static final String KEY_CLEANED_BAD = "catalog_cleaned_bad_v1";
+    /** 长期返回 429 / HTML 拦截页的镜像，升级时从旧配置里清掉 */
+    private static final String[] BAD_BASES = {
+            "https://ghfast.top/", "https://ghproxy.cn/", "https://ghps.cc/",
+            "https://ghproxy.net/", "https://gh.llkk.cc/"
+    };
 
     private MirrorCatalog() {
     }
 
     public static List<Mirror> defaults() {
         List<Mirror> list = new ArrayList<>();
-        list.add(new Mirror("ghfast.top", "https://ghfast.top/"));
+        // 只留实测稳定返回 206/200 的镜像。
+        // ghproxy.cn / ghps.cc / ghfast.top 长期返回 429 或 HTML 拦截页，已移除。
         // /gh/ 前缀式镜像：拼的是 GitHub 路径，不是完整链接
         list.add(new Mirror("xget.xi-xu.me/gh", "https://xget.xi-xu.me/gh/", Mirror.MODE_GH_PATH));
         list.add(new Mirror("gh-proxy.com", "https://gh-proxy.com/"));
-        list.add(new Mirror("ghproxy.net", "https://ghproxy.net/"));
         list.add(new Mirror("hub.gitmirror.com", "https://hub.gitmirror.com/"));
-        list.add(new Mirror("gh.llkk.cc", "https://gh.llkk.cc/"));
-        list.add(new Mirror("ghproxy.cn", "https://ghproxy.cn/"));
-        list.add(new Mirror("ghps.cc", "https://ghps.cc/"));
         list.add(new Mirror("github.moeyy.xyz", "https://github.moeyy.xyz/"));
         list.add(new Mirror("GitHub 直连", ""));
         return list;
@@ -65,6 +68,23 @@ public final class MirrorCatalog {
         } catch (Exception ignored) {
         }
         if (list.isEmpty()) return defaults();
+
+        // 一次性清理：把旧配置里那几个长期 429/拦截页的镜像删掉
+        if (!prefs(ctx).getBoolean(KEY_CLEANED_BAD, false)) {
+            java.util.Iterator<Mirror> it = list.iterator();
+            while (it.hasNext()) {
+                String base = it.next().base;
+                for (String bad : BAD_BASES) {
+                    if (bad.equalsIgnoreCase(base)) {
+                        it.remove();
+                        markRemoved(ctx, base);
+                        break;
+                    }
+                }
+            }
+            prefs(ctx).edit().putBoolean(KEY_CLEANED_BAD, true).apply();
+            save(ctx, list);
+        }
 
         // 老版本升级：一次性把新增的内置镜像补进来（用户主动删过的不再补回）
         if (!prefs(ctx).getBoolean(KEY_MIGRATED, false)) {

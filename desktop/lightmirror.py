@@ -46,9 +46,9 @@ if os.name == "nt" and hasattr(os, "add_dll_directory"):
 
 APP_NAME = "光速镜像"
 APP_NAME_EN = "LightMirror"
-APP_VERSION = "2.4.22"
-BUILD_NO = 27
-UA = "LightMirror-Desktop/2.4.22 (+https://github.com)"
+APP_VERSION = "2.4.23"
+BUILD_NO = 28
+UA = "LightMirror-Desktop/2.4.23 (+https://github.com)"
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
 BJ = timezone(timedelta(hours=8))
@@ -902,6 +902,18 @@ def mirror_score(m: dict) -> float:
     return score
 
 
+def healthy_mirrors(mirrors, max_fail=20):
+    """把连续失败多次的坏镜像临时排除。
+
+    像 ghproxy.cn / ghfast.top 这种已经累计失败上千次的镜像，继续塞进分片
+    池只会让大量分片卡在超时上（"部分分片下载失败"）。这里按近期 fail
+    计数过滤；全部坏掉时退回全部镜像，避免没得下。
+    """
+    enabled = [m for m in mirrors if m.get("enabled", True)]
+    good = [m for m in enabled if int(m.get("fail") or 0) < max_fail]
+    return good or enabled
+
+
 def ranked_mirrors(mirrors):
     enabled = [m for m in mirrors if m.get("enabled", True)]
     # 直连永远垫底，除非它是唯一选择
@@ -909,6 +921,27 @@ def ranked_mirrors(mirrors):
     direct = [m for m in enabled if not m.get("base")]
     normal.sort(key=mirror_score, reverse=True)
     return normal + direct or enabled
+
+
+def retry_delay(resp, fallback=1.0, cap=30.0):
+    """从 HTTP 响应里读 Retry-After（秒数或 HTTP 日期），失败退回 fallback。"""
+    try:
+        raw = resp.headers.get("Retry-After") if resp is not None else None
+        if not raw:
+            return fallback
+        raw = raw.strip()
+        if raw.isdigit():
+            return min(cap, max(fallback, float(raw)))
+        from email.utils import parsedate_to_datetime
+        dt = parsedate_to_datetime(raw)
+        if dt:
+            import datetime as _dt
+            now = _dt.datetime.now(_dt.timezone.utc)
+            secs = (dt - now).total_seconds()
+            return min(cap, max(fallback, secs))
+    except Exception:
+        pass
+    return fallback
 
 
 # --------------------------------------------------------------------------
@@ -1372,7 +1405,17 @@ class DownloadManager:
         success = False
         last_error = None
         # 整轮重试次数；下层还会按 failover_max 逐个换镜像，不用设太大
-        max_rounds = 4
+        max_rounds = 5
+        # ★ 逐轮降低并发分段：慢镜像 / 限流时 50 段只会让大量分片超时，
+        #   每败一轮就砍半，最后落到单连接，保住"能下完"比"下得快"更重要。
+        base_threads = int(self.state.config["threads"]) if self.state.config.get("segments") else 1
+        round_threads = [base_threads]
+        while len(round_threads) < max_rounds:
+            nxt = max(1, round_threads[-1] // 2)
+            if nxt == round_threads[-1]:
+                round_threads.append(1)
+            else:
+                round_threads.append(nxt)
         # 内容已经错了，续传只会继续错下去，这些情况必须从头重下
         bad_content_hints = (
             "哈希校验失败", "错误页", "文件头校验", "文件只有",
@@ -1401,7 +1444,16 @@ class DownloadManager:
                         t.status = "paused"
                         t.speed = 0
                         return
-                    threads = int(self.state.config["threads"]) if self.state.config.get("segments") else 1
+                    threads = round_threads[round_no - 1]
+                    # 换了更少的段数，旧的分片范围作废，必须重新切分
+                    if threads != getattr(t, "_last_threads", threads):
+                        with t.lock:
+                            t.seg_done = []
+                            t.seg_ranges = []
+                            t.done = 0
+                    t._last_threads = threads
+                    if threads > 1:
+                        log_line("下载", f"并发 · {t.filename} · 第 {round_no} 轮 · {threads} 段")
                     if supports_range and t.total and threads > 1:
                         self._download_segmented(t, working, threads)
                     else:
@@ -1495,6 +1547,8 @@ class DownloadManager:
 
     def _probe(self, t: Task, mirrors):
         last = None
+        # 探测也只跑健康镜像，坏镜像不浪费超时时间
+        mirrors = [m for m in mirrors if int(m.get("fail") or 0) < 20] or mirrors
         for m in mirrors:
             if t.stop_evt.is_set():
                 return 0, False, None
@@ -1505,6 +1559,13 @@ class DownloadManager:
                 with make_opener(self.state.config["proxy"]).open(
                         req, timeout=int(self.state.config["timeout"])) as r:
                     status = int(getattr(r, "status", 200) or 200)
+                    if status in (429, 503):
+                        m["fail"] = int(m.get("fail") or 0) + 1
+                        wait = retry_delay(r, fallback=2.0)
+                        last = HttpError(f"HTTP {status}")
+                        log_line("限流", f"{m.get('name')} · HTTP {status} · 等待 {wait:.0f}s")
+                        time.sleep(min(wait, 8.0))   # 探测阶段最多等 8 秒，避免卡死 UI
+                        continue
                     cr = r.headers.get("Content-Range") or ""
                     cl = int(r.headers.get("Content-Length") or 0)
                     ctype = r.headers.get("Content-Type") or ""
@@ -1540,7 +1601,7 @@ class DownloadManager:
         raise HttpError(f"所有镜像都连不上（{last}）")
 
     def _mirror_cycle(self, start=0):
-        pool = ranked_mirrors(self.state.mirrors)
+        pool = ranked_mirrors(healthy_mirrors(self.state.mirrors))
         if not pool:
             return []
         return pool[start:] + pool[:start]
@@ -1606,6 +1667,13 @@ class DownloadManager:
                     "Range": f"bytes={pos}-{end}", "User-Agent": UA, "Accept": "*/*"})
                 with make_opener(self.state.config["proxy"]).open(
                         req, timeout=int(self.state.config["timeout"])) as r:
+                    if r.status in (429, 503):
+                        m["fail"] = int(m.get("fail") or 0) + 1
+                        wait = retry_delay(r, fallback=2.0)
+                        log_line("限流", f"分片 {idx} · {m.get('name')} · HTTP {r.status} · 换镜像并等待 {wait:.0f}s")
+                        time.sleep(min(wait, 10.0))
+                        mpos += 1
+                        continue
                     if r.status != 206:
                         raise HttpError(f"HTTP {r.status}")
                     with open(t.part, "r+b") as f:
@@ -1677,6 +1745,14 @@ class DownloadManager:
                 req = urllib.request.Request(mirror_url(m, t.url), headers=headers)
                 with make_opener(self.state.config["proxy"]).open(
                         req, timeout=int(self.state.config["timeout"])) as r:
+                    if r.status in (429, 503):
+                        m["fail"] = int(m.get("fail") or 0) + 1
+                        wait = retry_delay(r, fallback=2.0)
+                        log_line("限流", f"{m.get('name')} · HTTP {r.status} · 等待 {wait:.0f}s")
+                        time.sleep(min(wait, 10.0))
+                        fails += 1
+                        mpos_change = fails
+                        continue
                     if r.status == 200 and pos:
                         pos = 0
                     # ★ 首块校验：镜像可能返回 HTML 拦截页（「请到手机上访问」、

@@ -167,9 +167,12 @@ jobs:
 
           | 文件 | 说明 |
           | --- | --- |
-          | `LightMirror-2.0.6.apk` | **安卓端**原版，176 KB，直接安装（minSdk 29 / targetSdk 36） |
-          | `LightMirror-Desktop-2.4.3.exe` | **电脑端** Python + PySide6 单文件版，35 MB |
+          | `LightMirror-2.0.7.apk` | **安卓端**原版，直接安装（minSdk 29 / targetSdk 36） |
+          | `LightMirror-Desktop-2.4.23.exe` | **电脑端** Python + PySide6 单文件版，38 MB |
           | `LightMirror-Desktop-3.0.0-rust.exe` | **电脑端** Rust + Tauri 便携版，5.4 MB，免安装 |
+
+          本版修复：镜像 429/503 识别并按 Retry-After 退避、连续限流自动降为单连接、
+          失败镜像自动降权、默认并发调低、安卓端新增 GitHub Token 入口（API 额度 60 → 5000/小时）。
 
           安卓端与两个电脑端功能一致（镜像测速、多任务并发、单文件多段并行、断点续传、版本追踪）。
           Rust 版只发布 Windows 桌面版，不再出安卓包。

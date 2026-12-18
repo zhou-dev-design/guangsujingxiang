@@ -291,6 +291,7 @@ public class DownloadEngine {
 
         int attempts = Math.min(maxAttempts, t.ranked.size());
         Exception last = null;
+        int throttleStreak = 0;
         for (int i = 0; i < attempts; i++) {
             if (t.cancelFlag) {
                 cleanup(part);
@@ -302,8 +303,16 @@ public class DownloadEngine {
             t.mirrorName = m.name;
             t.attempt = i + 1;
             notifyMirror(t, m.name, i + 1);
+            // 连续限流：先把分段降到 1（少开连接），再按 Retry-After 等待
+            if (throttleStreak > 0 && multiThread) {
+                segments = 1;
+                if (throttleStreak == 1) {
+                    notifyState(t, State.RUNNING, "遇到限流，自动降为单连接并退避");
+                }
+            }
             try {
                 fetch(t, m, part);
+                throttleStreak = 0;
                 wipeParts(part);   // 单连接完成时清掉上一次留下的分片
                 if (target.exists() && !target.delete()) throw new IOException("同名文件被占用");
                 if (!part.renameTo(target)) throw new IOException("重命名失败");
@@ -318,6 +327,11 @@ public class DownloadEngine {
                 t.state = State.CANCELLED;
                 notifyState(t, State.CANCELLED, "已取消");
                 return;
+            } catch (ThrottledException te) {
+                last = te;
+                throttleStreak++;
+                notifyState(t, State.RUNNING, "镜像限流 " + te.getMessage());
+                sleep(Math.min(te.retryAfterMs, 30000L));
             } catch (Exception e) {
                 last = e;
                 // 保留分片 / .part，换下一个镜像续传
@@ -761,6 +775,49 @@ public class DownloadEngine {
         }
     }
 
+    /** 镜像限流：429/503。带 Retry-After（秒），让上层真正退避而不是盲换镜像。 */
+    static class ThrottledException extends IOException {
+        final long retryAfterMs;
+
+        ThrottledException(int code, long retryAfterMs) {
+            super("HTTP " + code + "（限流，等待 " + (retryAfterMs / 1000) + " 秒）");
+            this.retryAfterMs = retryAfterMs;
+        }
+    }
+
+    /** 读 Retry-After：数字秒 或 HTTP 日期；缺省给 3 秒，上限 30 秒 */
+    private static long retryAfterMs(HttpURLConnection c) {
+        if (c == null) return 3000L;
+        String raw = c.getHeaderField("Retry-After");
+        if (raw != null) {
+            raw = raw.trim();
+            try {
+                long sec = Long.parseLong(raw);
+                return Math.max(1000L, Math.min(30000L, sec * 1000L));
+            } catch (NumberFormatException ignored) {
+                try {
+                    java.text.SimpleDateFormat f =
+                            new java.text.SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss 'GMT'", java.util.Locale.US);
+                    f.setTimeZone(java.util.TimeZone.getTimeZone("GMT"));
+                    long at = f.parse(raw).getTime();
+                    return Math.max(1000L, Math.min(30000L, at - System.currentTimeMillis()));
+                } catch (Exception ignored2) {
+                }
+            }
+        }
+        return 3000L;
+    }
+
+    /** 统一判断限流状态码，抛带退避时间的异常 */
+    private static void checkThrottle(HttpURLConnection c) throws IOException {
+        int code = c.getResponseCode();
+        if (code == 429 || code == 503) {
+            long wait = retryAfterMs(c);
+            c.disconnect();
+            throw new ThrottledException(code, wait);
+        }
+    }
+
     // ---------------------------------------------------------------- 回调
 
     private static void notifyState(Task t, State s, String msg) {
@@ -840,6 +897,11 @@ public class DownloadEngine {
                 if (loc == null) throw new IOException("重定向缺少地址");
                 cur = new URL(new URL(cur), loc).toString();
                 continue;
+            }
+            if (code == 429 || code == 503) {
+                long wait = retryAfterMs(c);
+                c.disconnect();
+                throw new ThrottledException(code, wait);
             }
             return c;
         }

@@ -66,6 +66,17 @@ public final class ReleaseChecker {
         void onError(String message);
     }
 
+    /** GitHub Token（可选）：从设置读入，带上后 API 额度 60 → 5000 次/小时 */
+    private static String authToken = "";
+
+    public static void init(android.content.Context ctx) {
+        try {
+            authToken = Settings.githubToken(ctx);
+        } catch (Exception ignored) {
+            authToken = "";
+        }
+    }
+
     private ReleaseChecker() {
     }
 
@@ -651,11 +662,26 @@ public final class ReleaseChecker {
         c.setConnectTimeout(12000);
         c.setReadTimeout(15000);
         c.setRequestProperty("Accept", "application/vnd.github+json");
-        c.setRequestProperty("User-Agent", "LightMirror/1.3 (Android)");
+        c.setRequestProperty("X-GitHub-Api-Version", "2022-11-28");
+        c.setRequestProperty("User-Agent", "LightMirror/2.0.7 (Android)");
+        if (!authToken.isEmpty()) {
+            c.setRequestProperty("Authorization", "Bearer " + authToken);
+        }
         int code = c.getResponseCode();
         if (code == 404) throw new ApiException("仓库不存在，或是一个私有仓库");
         if (code == 403 || code == 429) {
-            throw new ApiException("GitHub 接口限流了（每小时 60 次），过一会儿再试");
+            String reset = c.getHeaderField("X-RateLimit-Reset");
+            String wait = "";
+            if (reset != null) {
+                try {
+                    long sec = Long.parseLong(reset) * 1000L - System.currentTimeMillis();
+                    if (sec > 0) wait = "，约 " + (sec / 60000 + 1) + " 分钟后恢复";
+                } catch (Exception ignored) {
+                }
+            }
+            throw new ApiException(authToken.isEmpty()
+                    ? "GitHub 接口限流了（未登录每小时 60 次，且按共享出口 IP 算）" + wait + "。建议在设置里填 GitHub Token"
+                    : "GitHub 接口限流了" + wait + "，过一会儿再试");
         }
         if (code != 200) throw new ApiException("GitHub 返回 " + code + "，稍后再试");
 

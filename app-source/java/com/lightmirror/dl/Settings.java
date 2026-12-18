@@ -14,10 +14,10 @@ import java.util.Locale;
  */
 public final class Settings {
 
-    /* 同时下载的任务数 */
-    public static final int CONC_MIN = 1, CONC_MAX = 10, CONC_DEF = 3;
-    /* 单个文件切几段并发拉：默认拉满，让单个文件也吃满带宽 */
-    public static final int THREADS_MIN = 1, THREADS_MAX = 10, THREADS_DEF = 10;
+    /* 同时下载的任务数：默认降到 1，避免多任务抢同一镜像触发 429 */
+    public static final int CONC_MIN = 1, CONC_MAX = 10, CONC_DEF = 1;
+    /* 单个文件切几段：默认 3 段。免费镜像对高并发敏感，10 段容易吃 429 */
+    public static final int THREADS_MIN = 1, THREADS_MAX = 10, THREADS_DEF = 3;
     /* 测速探测分片 */
     public static final int CHUNK_MIN = 32, CHUNK_MAX = 4096, CHUNK_DEF = 256;   // KB
     /* 单个镜像超时 */
@@ -27,7 +27,17 @@ public final class Settings {
     /* 历史页最多显示多少条 */
     public static final int HIST_MIN = 5, HIST_MAX = 200, HIST_DEF = 20;
     /* 下载失败后最多再换几个镜像重试 */
-    public static final int TRY_MIN = 1, TRY_MAX = 10, TRY_DEF = 3;
+    public static final int TRY_MIN = 1, TRY_MAX = 10, TRY_DEF = 4;
+
+    /* GitHub Token：未登录时 API 每小时 60 次且按共享出口 IP 算，很容易 429 */
+    public static String githubToken(Context c) {
+        String s = p(c).getString("github_token", "");
+        return s == null ? "" : s.trim();
+    }
+
+    public static void setGithubToken(Context c, String v) {
+        p(c).edit().putString("github_token", v == null ? "" : v.trim()).apply();
+    }
 
     private Settings() {
     }
