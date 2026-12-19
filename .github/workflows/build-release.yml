@@ -134,7 +134,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          PY="$(ls release/LightMirror-Desktop-*.exe | grep -v rust | tail -1)"
+          # 按版本号数字取最新（不能用 tail -1：字符串排序里 2.4.3 会排在 2.4.23 后面）
+          PY="$(ls release/LightMirror-Desktop-*.exe \
+                | grep -v rust \
+                | sed -E 's/.*-([0-9]+\.[0-9]+\.[0-9]+)\.exe/\1 &/' \
+                | sort -t. -k1,1n -k2,2n -k3,3n \
+                | tail -1 \
+                | cut -d' ' -f2-)"
+          echo "选用 Python 版：$PY"
           cp "$PY" dist/
           ls -lh dist
 
@@ -172,7 +179,7 @@ jobs:
 
           | 文件 | 说明 |
           | --- | --- |
-          | `LightMirror-2.0.8.apk` | **安卓端**原版，直接安装（minSdk 29 / targetSdk 36） |
+          | `LightMirror-2.0.9.apk` | **安卓端**原版，直接安装（minSdk 29 / targetSdk 36） |
           | `LightMirror-Desktop-2.4.23.exe` | **电脑端** Python + PySide6 单文件版，38 MB |
           | `LightMirror-Desktop-3.0.0-rust.exe` | **电脑端** Rust + Tauri 便携版，5.4 MB，免安装 |
 

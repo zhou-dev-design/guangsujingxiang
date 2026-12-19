@@ -6,13 +6,23 @@
 
 | 端 | 版本 | 产物 | 说明 |
 | --- | --- | --- | --- |
-| 电脑端 | **2.4.22** | `release/LightMirror-Desktop-2.4.22.exe` | Python + PySide6 单文件，38 MB，GUI + 无 GUI 命令行后台下载 |
+| 电脑端 | **2.4.23** | `release/LightMirror-Desktop-2.4.23.exe` | Python + PySide6 单文件，38 MB，GUI + 无 GUI 命令行后台下载 |
 | 电脑端 | **3.0.0** | `release/LightMirror-Desktop-3.0.0-rust.exe` | Rust + Tauri 便携版，5.4 MB，免安装 |
-| 安卓端 | **2.0.6** | `release/LightMirror-2.0.6.apk` | minSdk 29 / targetSdk 36 / versionCode 26 |
+| 安卓端 | **2.0.9** | GitHub Release 里的 `LightMirror-2.0.9.apk` | minSdk 29 / targetSdk 36 / versionCode 29 |
 
 两端的版本号各自独立，修复记录混排在一起，标题里会标明是哪一端。
 
 ---
+
+### 2.0.9（安卓）/ 2.4.23（电脑）：镜像 429 限流根治
+
+- **现象**：版本追踪和下载频繁报 HTTP 429，下载停在 92% 报「部分分片下载失败」，手机端提示「等待 8 秒」后却不重试。
+- **原因**：公共镜像被大量请求限流；手机端 `ThrottledException` 是 `IOException` 子类，在分片重试里被当普通错误只等 300ms，`runTask` 的限流捕获永远接不到；电脑端测速后只剩 1~2 个慢镜像却仍用 50 段并发打满，大量分片超时。
+- **修法（两端）**：识别 429/503 读 `Retry-After` 真正等待；手机端限流异常原样透传、同一镜像原地重试最多 6 次并降为单连接；电脑端按失败次数排除坏镜像、逐轮降分段数（50→25→…→1）。
+- **附带**：手机端默认并发 3→1、分段 10→3；移除 ghproxy.cn / ghps.cc / ghfast.top 等长期返回拦截页的镜像；新增 GitHub Token 入口（API 额度 60→5000/小时）。
+- **CI**：修了 Release 选 exe 的 bug（字符串排序 `tail -1` 会选到旧版 2.4.3），改为按版本号数字排序。
+
+### 2.4.22（电脑端）：后台命令行模式 + 删除页幽灵窗根治
 
 ### 2.4.22（电脑端）：后台命令行模式 + 删除页幽灵窗根治
 
