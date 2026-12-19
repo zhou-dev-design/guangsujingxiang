@@ -1,10 +1,15 @@
 name: 构建与发布
 
-# 默认只打包安卓 APK；Rust 桌面 exe 是可选功能，手动触发时勾选 build_rust 才构建。
-# Python 版 exe 是仓库里现成的成品，存在就一起发到 Release，不影响默认 APK 流程。
+# push 源码到 main → 自动升版本号 → 只构建 APK → 自动发 Release。
+# Rust 桌面 exe 是可选功能：手动触发并勾选 build_rust 才构建。
+# 版本号回写的 commit 带 [skip ci]，避免无限循环。
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+    paths:
+      - "app-source/**"
+      - "desktop/**"
+      - "rust/**"
   workflow_dispatch:
     inputs:
       build_rust:
@@ -20,8 +25,36 @@ jobs:
   apk:
     name: 安卓 APK（原版 Java）
     runs-on: ubuntu-latest
+    # 双保险：回写版本号的 commit 由 bot 推的，即使 [skip ci] 失效也不再触发
+    if: ${{ github.actor != 'github-actions[bot]' }}
     steps:
       - uses: actions/checkout@v5
+
+      - name: 自动升级版本号
+        shell: bash
+        run: |
+          set -euo pipefail
+          MF="app-source/AndroidManifest.xml"
+          RC="app-source/java/com/lightmirror/dl/ReleaseChecker.java"
+          OLD_VC="$(grep -o 'versionCode="[0-9]*"' "$MF" | grep -o '[0-9]*')"
+          OLD_VN="$(grep -o 'versionName="[^"]*"' "$MF" | sed 's/versionName="//;s/"//')"
+          NEW_VC=$((OLD_VC + 1))
+          NEW_VN="$(echo "$OLD_VN" | awk -F. '{printf "%d.%d.%d", $1, $2, $3+1}')"
+          echo "版本 $OLD_VN ($OLD_VC) → $NEW_VN ($NEW_VC)"
+
+          sed -i "s/versionCode=\"$OLD_VC\"/versionCode=\"$NEW_VC\"/" "$MF"
+          sed -i "s/versionName=\"$OLD_VN\"/versionName=\"$NEW_VN\"/" "$MF"
+          # UA 里的版本号同步（只改本项目 LightMirror/n.n.n）
+          sed -i "s#LightMirror/[0-9][0-9.]* (Android)#LightMirror/$NEW_VN (Android)#" "$RC"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$MF" "$RC"
+          git commit -m "chore: bump version to $NEW_VN [skip ci]" || true
+          git push
+
+          echo "$NEW_VN" > new_version.txt
+          echo "NEW_VERSION=$NEW_VN" >> "$GITHUB_ENV"
 
       - name: 装 JDK 17
         uses: actions/setup-java@v5
@@ -84,10 +117,16 @@ jobs:
           path: release/*.apk
           if-no-files-found: error
 
+      - uses: actions/upload-artifact@v6
+        with:
+          name: version
+          path: new_version.txt
+          if-no-files-found: error
+
   windows:
     name: 桌面 EXE（Rust + Tauri，可选）
-    # 默认跳过；只有手动触发并勾选 build_rust 时才构建。打 tag 时 inputs 为空 → 不跑。
-    if: ${{ inputs.build_rust == true }}
+    # 默认跳过；只有手动触发并勾选 build_rust 时才构建。push 时 inputs 为空 → 不跑。
+    if: ${{ github.actor != 'github-actions[bot]' && inputs.build_rust == true }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
@@ -128,12 +167,10 @@ jobs:
 
   release:
     name: 发布（APK 必发，Rust 可选）
-    # 只依赖 apk：windows 被跳过时 release 仍要跑。
     needs: [apk, windows]
     # apk 必须成功；windows 可以是 success 或 skipped（被跳过是默认情况）。
     if: ${{ !cancelled() && needs.apk.result == 'success' &&
-             (needs.windows.result == 'success' || needs.windows.result == 'skipped') &&
-             startsWith(github.ref, 'refs/tags/') }}
+             (needs.windows.result == 'success' || needs.windows.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -166,13 +203,10 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
         run: |
           set -uo pipefail
-          # 同 tag 的旧发布先删（保留 tag）；只清理本项目自己的旧版本 tag（v*）。
-          # 本仓库的 wechat-epub-downloader 分支是「公众号转EPUB」，其 wxalbum-* 发布由那边的
-          # 两条 workflow 独立维护，这里一律不动，避免两个分支的 Release 互相清掉。
-          gh release delete "$TAG" --yes 2>/dev/null || true
+          # 只清理本项目自己的旧版本（v*）。
+          # wechat-epub-downloader 分支的 wxalbum-* / bili 发布由那边独立维护，一律不动。
           gh release list --limit 100 --json tagName --jq '.[].tagName' | while read -r t; do
             [ -z "$t" ] && continue
             [ "$t" = "$TAG" ] && continue
@@ -188,9 +222,10 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          VER="$(cat dist/new_version.txt)"
+          TAG="v$VER"
           {
             echo "按需自取："
             echo
@@ -208,6 +243,7 @@ jobs:
             echo "本版修复：镜像 429/503 识别并按 Retry-After 退避、连续限流自动降为单连接、"
             echo "失败镜像自动降权、默认并发调低、安卓端新增 GitHub Token 入口（API 额度 60 → 5000/小时）。"
             echo
+            echo "版本号由 CI 在 push 源码时自动递增：versionCode +1、versionName 的 patch +1。"
             echo "默认只构建安卓 APK；Rust 桌面 exe 为可选，需手动触发并勾选 build_rust 才会构建并发布。"
           } > notes.md
           gh release create "$TAG" dist/* \

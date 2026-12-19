@@ -82,7 +82,12 @@ build.sh       一键构建脚本
 
 Windows 上双击 `build.bat`，没配 Android SDK 时会自动只构建桌面 exe。
 
-**GitHub Actions**：打 tag 默认只构建并发布安卓 APK；Rust 桌面 exe 是可选功能——在 Actions 页手动触发「构建与发布」并勾选 `build_rust` 才会构建。发布时仓库 `release/` 里若有 Python 版 exe 会一并带上，没有也不影响。
+**GitHub Actions**：push 源码到 `main` 会自动触发构建，**默认只构建并发布安卓 APK**。
+
+- **版本号自动递增**：CI 每次构建前把 `versionCode +1`、`versionName` 的 patch +1（如 2.0.9 → 2.0.10），回写源码并带 `[skip ci]` 提交，避免循环。手机端靠 `versionCode` 检测更新，所以每次 push 都会升一版。
+- **Rust 桌面 exe 是可选功能**：在 Actions 页手动触发「构建与发布」并勾选 `build_rust` 才会构建。
+- 发布时仓库 `release/` 里若有 Python 版 exe 会一并带上，没有也不影响。
+- 本地改完代码先 `git pull` 再 push——CI 回写的版本号 commit 会先于你的新提交。
 
 版本号只在一处维护：安卓读 `app-source/AndroidManifest.xml` 的 `versionName`，Rust 读 `rust/src-tauri/tauri.conf.json` 的 `version`，Python 读 `desktop/lightmirror.py` 的 `APP_VERSION`。
 
