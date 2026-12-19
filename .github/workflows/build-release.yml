@@ -1,10 +1,17 @@
 name: 构建与发布
 
-# 打个 tag 就出成品：安卓 APK + Rust 桌面 exe，连同 Python 版 exe 一起发到 Release
+# 默认只打包安卓 APK；Rust 桌面 exe 是可选功能，手动触发时勾选 build_rust 才构建。
+# Python 版 exe 是仓库里现成的成品，存在就一起发到 Release，不影响默认 APK 流程。
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      build_rust:
+        description: "可选：同时构建 Rust 桌面 exe（默认关闭，只构建 APK）"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -78,7 +85,9 @@ jobs:
           if-no-files-found: error
 
   windows:
-    name: 桌面 EXE（Rust + Tauri）
+    name: 桌面 EXE（Rust + Tauri，可选）
+    # 默认跳过；只有手动触发并勾选 build_rust 时才构建。打 tag 时 inputs 为空 → 不跑。
+    if: ${{ inputs.build_rust == true }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
@@ -118,9 +127,13 @@ jobs:
           if-no-files-found: error
 
   release:
-    name: 发布（3 个成品放一起）
+    name: 发布（APK 必发，Rust 可选）
+    # 只依赖 apk：windows 被跳过时 release 仍要跑。
     needs: [apk, windows]
-    if: startsWith(github.ref, 'refs/tags/')
+    # apk 必须成功；windows 可以是 success 或 skipped（被跳过是默认情况）。
+    if: ${{ !cancelled() && needs.apk.result == 'success' &&
+             (needs.windows.result == 'success' || needs.windows.result == 'skipped') &&
+             startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -141,8 +154,12 @@ jobs:
                 | sort -t. -k1,1n -k2,2n -k3,3n \
                 | tail -1 \
                 | cut -d' ' -f2-)"
-          echo "选用 Python 版：$PY"
-          cp "$PY" dist/
+          if [ -n "$PY" ]; then
+            echo "选用 Python 版：$PY"
+            cp "$PY" dist/
+          else
+            echo "仓库里没有 Python 版 exe，本次只发布 APK"
+          fi
           ls -lh dist
 
       - name: 清掉旧 Release，再发新的
@@ -174,21 +191,25 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          cat > notes.md <<'EOF'
-          三个版本放在一起，按需自取：
-
-          | 文件 | 说明 |
-          | --- | --- |
-          | `LightMirror-2.0.9.apk` | **安卓端**原版，直接安装（minSdk 29 / targetSdk 36） |
-          | `LightMirror-Desktop-2.4.23.exe` | **电脑端** Python + PySide6 单文件版，38 MB |
-          | `LightMirror-Desktop-3.0.0-rust.exe` | **电脑端** Rust + Tauri 便携版，5.4 MB，免安装 |
-
-          本版修复：镜像 429/503 识别并按 Retry-After 退避、连续限流自动降为单连接、
-          失败镜像自动降权、默认并发调低、安卓端新增 GitHub Token 入口（API 额度 60 → 5000/小时）。
-
-          安卓端与两个电脑端功能一致（镜像测速、多任务并发、单文件多段并行、断点续传、版本追踪）。
-          Rust 版只发布 Windows 桌面版，不再出安卓包。
-          EOF
+          {
+            echo "按需自取："
+            echo
+            echo "| 文件 | 说明 |"
+            echo "| --- | --- |"
+            for f in dist/*; do
+              n="$(basename "$f")"
+              case "$n" in
+                *.apk) echo "| \`$n\` | **安卓端**原版，直接安装（minSdk 29 / targetSdk 36） |" ;;
+                *-rust.exe) echo "| \`$n\` | **电脑端** Rust + Tauri 便携版，5.4 MB，免安装（可选构建） |" ;;
+                *.exe) echo "| \`$n\` | **电脑端** Python + PySide6 单文件版，38 MB |" ;;
+              esac
+            done
+            echo
+            echo "本版修复：镜像 429/503 识别并按 Retry-After 退避、连续限流自动降为单连接、"
+            echo "失败镜像自动降权、默认并发调低、安卓端新增 GitHub Token 入口（API 额度 60 → 5000/小时）。"
+            echo
+            echo "默认只构建安卓 APK；Rust 桌面 exe 为可选，需手动触发并勾选 build_rust 才会构建并发布。"
+          } > notes.md
           gh release create "$TAG" dist/* \
             --title "光速镜像 $TAG" \
             --notes-file notes.md

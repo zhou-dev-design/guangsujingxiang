@@ -80,7 +80,9 @@ build.sh       一键构建脚本
 ./build.sh py       # 只出 Python 桌面 exe（需要 Python 3 + PyInstaller）
 ```
 
-Windows 上双击 `build.bat`，没配 Android SDK 时会自动只构建桌面 exe。打 tag 会触发 GitHub Actions，自动构建并发布三个成品。
+Windows 上双击 `build.bat`，没配 Android SDK 时会自动只构建桌面 exe。
+
+**GitHub Actions**：打 tag 默认只构建并发布安卓 APK；Rust 桌面 exe 是可选功能——在 Actions 页手动触发「构建与发布」并勾选 `build_rust` 才会构建。发布时仓库 `release/` 里若有 Python 版 exe 会一并带上，没有也不影响。
 
 版本号只在一处维护：安卓读 `app-source/AndroidManifest.xml` 的 `versionName`，Rust 读 `rust/src-tauri/tauri.conf.json` 的 `version`，Python 读 `desktop/lightmirror.py` 的 `APP_VERSION`。
 
