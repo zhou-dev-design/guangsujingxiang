@@ -1369,13 +1369,6 @@ public class MainActivity extends Activity {
                         + "抓取、清洗、EPUB 打包全部本地完成，不联网上传任何内容。",
                 Ui.dim(this, R.attr.dT1, 11.5f), R.attr.cText3, false);
         c4.addView(about);
-        TextView legacy = Ui.smallButton(this, "旧版（Chaquopy）可同时安装");
-        legacy.setEnabled(false);
-        dimButton(legacy, false);
-        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        llp.topMargin = dp(10);
-        c4.addView(legacy, llp);
         box.addView(c4, cardLp(10));
 
         buildThemeChips();

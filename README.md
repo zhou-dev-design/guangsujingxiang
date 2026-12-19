@@ -8,11 +8,10 @@
 
 | 版本 | 平台 | 说明 |
 | --- | --- | --- |
-| [原生版 v1.3 APK](https://github.com/zhou-dev-design/guangsujingxiang/releases/download/wxalbum-native-latest/wxalbum-native.apk) | Android 7.0+ | **推荐**，纯 Java，≈100 KB，包名 `com.wxalbum.nativeapp` |
-| [旧版 APK](https://github.com/zhou-dev-design/guangsujingxiang/releases/download/wxalbum-apk-latest/app-debug.apk) | Android 10+ | WebView + Chaquopy，≈11 MB，包名 `com.wxalbum.app`，可与原生版共存 |
+| [原生版 v1.3 APK](https://github.com/zhou-dev-design/guangsujingxiang/releases/download/wxalbum-native-latest/wxalbum-native.apk) | Android 7.0+ | 纯 Java，≈100 KB，包名 `com.wxalbum.nativeapp` |
 | 桌面端 | Win / macOS / Linux | 源码 `wxalbum-desktop/`，Python 3.9+，浏览器界面 |
 
-两个安卓版本号各自独立；覆盖安装必须使用同一张证书（见「构建与签名」）。
+覆盖安装必须使用同一张证书（见「构建与签名」）。
 
 ## 快速开始
 
@@ -44,10 +43,9 @@ Windows 也可双击 `start.bat`；重复启动会复用已有实例。界面四
 ## 目录结构
 
 ```
-.github/workflows/   两条 CI（原生版 / 旧版 APK）
+.github/workflows/   原生版 CI
 wxalbum-desktop/     app.py 后端 · web/ 前端 · assets/ 图标 · _test/ 回归测试 · start.bat · validate.py
 wxalbum-native/      纯 Java 源码（Fetcher/Cleaner/EpubBuilder/Engine/Ui）+ res/ 主题 + _test/
-wxalbum-android/     旧版 WebView + Chaquopy
 ```
 
 ## 构建与签名
@@ -55,8 +53,7 @@ wxalbum-android/     旧版 WebView + Chaquopy
 需要 JDK 17 + Android SDK 34 + Gradle 8.7：
 
 ```bash
-cd wxalbum-native  && gradle assembleRelease   # 推荐版本
-cd wxalbum-android && gradle assembleDebug     # 旧版
+cd wxalbum-native && gradle assembleRelease
 ```
 
 签名证书 `*.p12` 不入库。CI 从仓库 Secrets 的 `KEYSTORE_BASE64` / `KEYSTORE_PASSWORD` 还原同一张证书，SHA-256 为
@@ -68,11 +65,10 @@ cd wxalbum-android && gradle assembleDebug     # 旧版
 | Workflow | 触发路径 | Release tag | 资产 |
 | --- | --- | --- | --- |
 | `wxalbum-native.yml` | `wxalbum-native/**` | `wxalbum-native-latest` | `wxalbum-native.apk` |
-| `wxalbum-apk.yml` | `wxalbum-android/**` | `wxalbum-apk-latest` | `app-debug.apk` |
 
-只有推送到 **`wechat-epub-downloader`** 分支才会构建并发布，也支持 Actions 页面手动 `workflow_dispatch`；桌面端改动不会触发 APK 构建。两条 workflow 都设了 `make_latest: false`。
+只有推送到 **`wechat-epub-downloader`** 分支才会构建并发布，也支持 Actions 页面手动 `workflow_dispatch`；桌面端改动不会触发 APK 构建。该 workflow 设了 `make_latest: false`。
 
-GitHub 的 Release 属于仓库、绑在 tag 上，所以与 `main` 的发布同列一个页面：`main` 发版只清理自己的 `v*` 旧 Release，本分支只操作 `wxalbum-*` 两个 tag，两边互不干扰。要彻底分成两个 Releases 页面只能拆仓库。
+GitHub 的 Release 属于仓库、绑在 tag 上，所以与 `main` 的发布同列一个页面：`main` 发版只清理自己的 `v*` 旧 Release，本分支只操作 `wxalbum-native-latest` 这一个 tag，两边互不干扰。要彻底分成两个 Releases 页面只能拆仓库。
 
 ## 测试
 

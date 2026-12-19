@@ -123,7 +123,7 @@ jobs:
           tag_name: wxalbum-native-latest
           name: 公众号转EPUB 原生版（纯 Java）
           body: |
-            纯 Java 实现，不打包 Python 运行时，体积远小于 Chaquopy 版。
-            包名独立（com.wxalbum.nativeapp），可以与旧版同时安装。
+            纯 Java 实现，不打包 Python 运行时，体积小巧。
+            包名 com.wxalbum.nativeapp，抓取、清洗、EPUB 打包全部本地完成。
           files: dist/wxalbum-native.apk
           make_latest: false
